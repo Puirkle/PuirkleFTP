@@ -1,0 +1,39 @@
+[package]
+name = "puirkle-ftp"
+version = "0.2.0"
+edition = "2021"
+description = "PuirkleFTP - a simple, friendly FTP / FTPS / SFTP client and FTP server"
+
+[[bin]]
+name = "PuirkleFTP"
+path = "src/main.rs"
+
+[[bin]]
+name = "PuirkleFTP-Server"
+path = "src/server_main.rs"
+
+[dependencies]
+eframe = "0.29"
+egui_extras = "0.29"
+suppaftp = { version = "6", features = ["native-tls"] }
+russh = { version = "0.65", default-features = false, features = ["ring", "rsa", "flate2"] }
+russh-sftp = "4"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dirs = "5"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+trash = "5"
+rfd = "0.15"
+# Server side
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rcgen = "0.13"
+sha2 = "0.10"
+getrandom = "0.2"
+# Auto-update
+ureq = { version = "2", features = ["json"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

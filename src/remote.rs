@@ -1,0 +1,383 @@
+//! One connection to a server, whatever the protocol (FTP, FTPS or SFTP).
+//! The browse and transfer workers only talk to [`Remote`], so every feature
+//! works the same way over all protocols.
+
+use crate::model::{FileEntry, Protocol, Site};
+use crate::sftp::SftpConn;
+use std::fmt;
+use std::io::{self, Read, Write};
+use std::net::ToSocketAddrs;
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use suppaftp::list::File as ListFile;
+use suppaftp::native_tls::TlsConnector;
+use suppaftp::types::FileType;
+use suppaftp::{FtpError, NativeTlsConnector, NativeTlsFtpStream};
+
+pub type Ftp = NativeTlsFtpStream;
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+pub struct RemoteError {
+    pub msg: String,
+    /// The connection is probably dead and should be reopened.
+    pub fatal: bool,
+}
+
+impl fmt::Display for RemoteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
+
+impl From<FtpError> for RemoteError {
+    fn from(e: FtpError) -> Self {
+        let fatal = matches!(e, FtpError::ConnectionError(_) | FtpError::BadResponse)
+            || e.to_string().contains("421");
+        RemoteError { msg: e.to_string(), fatal }
+    }
+}
+
+impl From<io::Error> for RemoteError {
+    fn from(e: io::Error) -> Self {
+        RemoteError { msg: e.to_string(), fatal: true }
+    }
+}
+
+pub type RResult<T> = Result<T, RemoteError>;
+
+
+// ---------------------------------------------------------------------------
+// Connection
+// ---------------------------------------------------------------------------
+
+
+pub enum Remote {
+    Ftp(Box<Ftp>),
+    Sftp(Box<SftpConn>),
+}
+
+/// Messages worth showing to the user after connecting (welcome text, host key info).
+pub struct ConnectInfo {
+    pub messages: Vec<String>,
+}
+
+pub fn connect(site: &Site) -> Result<(Remote, ConnectInfo), String> {
+    let host = site.host.trim();
+    let addrs: Vec<std::net::SocketAddr> = (host, site.port)
+        .to_socket_addrs()
+        .map_err(|e| format!("Cannot find server \"{host}\": {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("Cannot find server \"{host}\""));
+    }
+    // Try every address (e.g. "localhost" may be IPv6 and IPv4).
+    let mut last = String::new();
+    for addr in addrs {
+        let r = match site.protocol {
+            Protocol::Sftp => connect_sftp(site, addr),
+            _ => connect_ftp(site, addr),
+        };
+        match r {
+            Ok(v) => return Ok(v),
+            Err(ConnErr::Unreachable(e)) => last = e,
+            Err(ConnErr::Other(e)) => return Err(e),
+        }
+    }
+    Err(last)
+}
+
+/// Could not reach this address (try the next one) vs. a real failure.
+pub enum ConnErr {
+    Unreachable(String),
+    Other(String),
+}
+
+impl From<String> for ConnErr {
+    fn from(s: String) -> Self {
+        ConnErr::Other(s)
+    }
+}
+
+fn connect_ftp(site: &Site, addr: std::net::SocketAddr) -> Result<(Remote, ConnectInfo), ConnErr> {
+    let host = site.host.trim();
+    let mut ftp = Ftp::connect_timeout(addr, Duration::from_secs(15))
+        .map_err(|e| ConnErr::Unreachable(format!("Cannot connect to {host}:{}: {e}", site.port)))?;
+    if addr.is_ipv6() {
+        ftp.set_mode(suppaftp::Mode::ExtendedPassive);
+    }
+    let _ = ftp.get_ref().set_read_timeout(Some(Duration::from_secs(60)));
+    let _ = ftp.get_ref().set_write_timeout(Some(Duration::from_secs(60)));
+    // Servers behind NAT often announce a private IP for passive mode;
+    // use the control connection's address instead.
+    ftp.set_passive_nat_workaround(true);
+
+    if site.protocol.is_tls() {
+        let mut builder = TlsConnector::builder();
+        if site.protocol == Protocol::FtpsInsecure {
+            builder.danger_accept_invalid_certs(true);
+            builder.danger_accept_invalid_hostnames(true);
+        }
+        let tls = builder.build().map_err(|e| format!("TLS setup failed: {e}"))?;
+        ftp = ftp
+            .into_secure(NativeTlsConnector::from(tls), host)
+            .map_err(|e| format!("Secure (TLS) connection failed: {e}"))?;
+    }
+
+    let mut messages = Vec::new();
+    if let Some(w) = ftp.get_welcome_msg() {
+        messages.push(format!("Server says: {}", w.trim()));
+    }
+    let (user, pass) = if site.user.trim().is_empty() {
+        ("anonymous", "anonymous@")
+    } else {
+        (site.user.trim(), site.password.as_str())
+    };
+    ftp.login(user, pass)
+        .map_err(|e| format!("Login failed for \"{user}\": {e}"))?;
+    ftp.transfer_type(FileType::Binary)
+        .map_err(|e| format!("Could not switch to binary mode: {e}"))?;
+    Ok((Remote::Ftp(Box::new(ftp)), ConnectInfo { messages }))
+}
+
+fn connect_sftp(site: &Site, addr: std::net::SocketAddr) -> Result<(Remote, ConnectInfo), ConnErr> {
+    let (conn, messages) = crate::sftp::connect(site, addr)?;
+    Ok((Remote::Sftp(Box::new(conn)), ConnectInfo { messages }))
+}
+
+// ---------------------------------------------------------------------------
+// Operations
+// ---------------------------------------------------------------------------
+impl Remote {
+    /// The folder the server puts us in after login.
+    pub fn home(&mut self) -> String {
+        match self {
+            Remote::Ftp(f) => f.pwd().unwrap_or_else(|_| "/".into()),
+            Remote::Sftp(s) => s.home(),
+
+        }
+    }
+
+    /// List a folder. Returns the server's canonical path and the entries.
+    pub fn list(&mut self, path: &str) -> RResult<(String, Vec<FileEntry>)> {
+        match self {
+            Remote::Ftp(ftp) => {
+                ftp.cwd(path)?;
+                let pwd = ftp.pwd().unwrap_or_else(|_| path.to_string());
+                let lines = ftp.list(None)?;
+                let mut out = Vec::with_capacity(lines.len());
+                for line in lines {
+                    if let Ok(f) = ListFile::from_str(&line) {
+                        let name = f.name().to_string();
+                        if name == "." || name == ".." || name.is_empty() {
+                            continue;
+                        }
+                        out.push(FileEntry {
+                            name,
+                            is_dir: f.is_directory(),
+                            is_link: f.is_symlink(),
+                            size: f.size() as u64,
+                            modified: Some(f.modified()),
+                        });
+                    }
+                }
+                Ok((pwd, out))
+            }
+            Remote::Sftp(s) => s.list(path),
+        }
+    }
+
+    pub fn mkdir(&mut self, path: &str) -> RResult<()> {
+        match self {
+            Remote::Ftp(f) => Ok(f.mkdir(path)?),
+            Remote::Sftp(s) => s.mkdir(path),
+        }
+    }
+
+    pub fn remove_file(&mut self, path: &str) -> RResult<()> {
+        match self {
+            Remote::Ftp(f) => Ok(f.rm(path)?),
+            Remote::Sftp(s) => s.remove_file(path),
+        }
+    }
+
+    pub fn remove_dir(&mut self, path: &str) -> RResult<()> {
+        match self {
+            Remote::Ftp(f) => {
+                // Some servers refuse to remove the folder we are standing in.
+                let parent = parent_remote(path).unwrap_or_else(|| "/".to_string());
+                let _ = f.cwd(&parent);
+                Ok(f.rmdir(path)?)
+            }
+            Remote::Sftp(s) => s.remove_dir(path),
+        }
+    }
+
+    /// Delete a folder and everything inside it.
+    pub fn remove_tree(&mut self, path: &str) -> RResult<()> {
+        let (_, entries) = self.list(path)?;
+        for e in entries {
+            let child = join_remote(path, &e.name);
+            if e.is_dir && !e.is_link {
+                self.remove_tree(&child)?;
+            } else {
+                self.remove_file(&child)?;
+            }
+        }
+        self.remove_dir(path)
+    }
+
+    pub fn rename(&mut self, from: &str, to: &str) -> RResult<()> {
+        match self {
+            Remote::Ftp(f) => Ok(f.rename(from, to)?),
+            Remote::Sftp(s) => s.rename(from, to),
+        }
+    }
+
+    /// Size of a remote file, or `None` if it does not exist.
+    pub fn file_size(&mut self, path: &str) -> RResult<Option<u64>> {
+        match self {
+            Remote::Ftp(f) => match f.size(path) {
+                Ok(n) => Ok(Some(n as u64)),
+                Err(e) => {
+                    let e = RemoteError::from(e);
+                    if e.fatal {
+                        Err(e)
+                    } else {
+                        Ok(None)
+                    }
+                }
+            },
+            Remote::Sftp(s) => s.file_size(path),
+        }
+    }
+
+    /// Download `path` into `out`, starting at `offset` (for resuming).
+    /// Returns Ok(false) if cancelled (the connection should then be dropped).
+    pub fn download(
+        &mut self,
+        path: &str,
+        offset: u64,
+        out: &mut dyn Write,
+        cancel: &AtomicBool,
+        on_bytes: &mut dyn FnMut(u64),
+    ) -> RResult<bool> {
+        match self {
+            Remote::Ftp(ftp) => {
+                if offset > 0 {
+                    ftp.resume_transfer(offset as usize)?;
+                }
+                let mut stream = ftp.retr_as_stream(path)?;
+                let finished = copy_with_progress(&mut stream, out, cancel, on_bytes)?;
+                if !finished {
+                    return Ok(false);
+                }
+                ftp.finalize_retr_stream(stream)?;
+                Ok(true)
+            }
+            Remote::Sftp(s) => s.download(path, offset, out, cancel, on_bytes),
+        }
+    }
+
+    /// Upload from `input` to `path`. With `append`, data is added to the end of
+    /// the existing remote file (for resuming).
+    pub fn upload(
+        &mut self,
+        input: &mut dyn Read,
+        path: &str,
+        append: bool,
+        cancel: &AtomicBool,
+        on_bytes: &mut dyn FnMut(u64),
+    ) -> RResult<bool> {
+        match self {
+            Remote::Ftp(ftp) => {
+                let mut stream = if append {
+                    ftp.append_with_stream(path)?
+                } else {
+                    ftp.put_with_stream(path)?
+                };
+                let finished = copy_with_progress(input, &mut stream, cancel, on_bytes)?;
+                if !finished {
+                    return Ok(false);
+                }
+                ftp.finalize_put_stream(stream)?;
+                Ok(true)
+            }
+            Remote::Sftp(s) => s.upload(input, path, append, cancel, on_bytes),
+        }
+    }
+
+    pub fn quit(self) {
+        match self {
+            Remote::Ftp(mut f) => {
+                let _ = f.quit();
+            }
+            Remote::Sftp(s) => s.quit(),
+
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Path helpers
+// ---------------------------------------------------------------------------
+
+pub fn join_remote(dir: &str, name: &str) -> String {
+    if dir.ends_with('/') {
+        format!("{dir}{name}")
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+/// Parent folder of a remote path, or `None` when already at the root.
+pub fn parent_remote(path: &str) -> Option<String> {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.rfind('/') {
+        Some(0) => Some("/".to_string()),
+        Some(i) => Some(trimmed[..i].to_string()),
+        None => None,
+    }
+}
+
+pub fn file_name_of(path: &str) -> String {
+    path.trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or(path)
+        .to_string()
+}
+
+pub fn copy_with_progress(
+    reader: &mut dyn Read,
+    writer: &mut dyn Write,
+    cancel: &AtomicBool,
+    on_bytes: &mut dyn FnMut(u64),
+) -> io::Result<bool> {
+    let mut buf = vec![0u8; 128 * 1024];
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        writer.write_all(&buf[..n])?;
+        on_bytes(n as u64);
+    }
+    writer.flush()?;
+    Ok(true)
+}
+
+
