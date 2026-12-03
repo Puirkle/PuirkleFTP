@@ -86,6 +86,8 @@ pub struct User {
     pub max_up_kbps: u64,
     /// Most this user may store in the folders they can upload to, in MB; 0 = use the group's (or none).
     pub quota_mb: u64,
+    /// Two-factor login: base32 TOTP secret (empty = off).
+    pub totp_secret: String,
     /// Old (single folder) format, only read to migrate it into `mounts`.
     #[serde(skip_serializing)]
     pub home: String,
@@ -109,6 +111,7 @@ impl Default for User {
             max_down_kbps: 0,
             max_up_kbps: 0,
             quota_mb: 0,
+            totp_secret: String::new(),
             home: String::new(),
             can_read: true,
             can_write: true,
@@ -245,6 +248,23 @@ pub struct ServerConfig {
     /// Keep a list of uploads, downloads and deletes in history.jsonl.
     pub keep_history: bool,
     pub alerts: Alerts,
+    /// SFTP (file transfer over SSH) next to FTP.
+    pub sftp_enabled: bool,
+    pub sftp_port: u16,
+    /// The web page: administration, users' files, and share links.
+    pub web_enabled: bool,
+    pub web_port: u16,
+    /// Serve the web page over HTTPS with the server's certificate.
+    pub web_https: bool,
+    /// FTP users may sign in to the web page to see their files and make share links.
+    pub web_users: bool,
+    /// Web administrator password (salted hash; empty = no admin sign-in) and its 2FA secret.
+    pub web_admin_salt: String,
+    pub web_admin_hash: String,
+    pub web_admin_totp: String,
+    /// The address people use to reach the web page from outside, for share links,
+    /// e.g. "https://ftp.example.com:8080". Empty = worked out automatically.
+    pub public_url: String,
 }
 
 /// Where to send notifications, and for what.
@@ -341,6 +361,21 @@ impl ServerConfig {
         self.window_hash = tmp.hash;
     }
 
+    pub fn has_web_admin(&self) -> bool {
+        !self.web_admin_hash.is_empty()
+    }
+
+    pub fn set_web_admin_password(&mut self, password: &str) {
+        let mut tmp = User::default();
+        tmp.set_password(password);
+        self.web_admin_salt = tmp.salt;
+        self.web_admin_hash = tmp.hash;
+    }
+
+    pub fn check_web_admin_password(&self, password: &str) -> bool {
+        self.has_web_admin() && User { salt: self.web_admin_salt.clone(), hash: self.web_admin_hash.clone(), ..Default::default() }.check_password(password)
+    }
+
     pub fn check_window_password(&self, password: &str) -> bool {
         let tmp = User { salt: self.window_salt.clone(), hash: self.window_hash.clone(), ..Default::default() };
         tmp.check_password(password)
@@ -382,8 +417,31 @@ impl Default for ServerConfig {
             max_upload_mb: 0,
             keep_history: true,
             alerts: Alerts::default(),
+            sftp_enabled: false,
+            sftp_port: 2222,
+            web_enabled: false,
+            web_port: 8080,
+            web_https: true,
+            web_users: true,
+            web_admin_salt: String::new(),
+            web_admin_hash: String::new(),
+            web_admin_totp: String::new(),
+            public_url: String::new(),
         }
     }
+}
+
+/// Tests that start a real server share one settings folder (the environment is process-wide).
+#[cfg(test)]
+pub fn test_dir() -> PathBuf {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let d = std::env::temp_dir().join(format!("puirkle-test-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::env::set_var("PUIRKLE_SERVER_DIR", &d);
+        d
+    })
+    .clone()
 }
 
 /// The settings folder: %ProgramData%\PuirkleFTP, or PUIRKLE_SERVER_DIR if set.

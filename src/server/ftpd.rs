@@ -89,7 +89,247 @@ pub struct Shared {
     usage: Mutex<HashMap<String, (Instant, u64)>>,
 }
 
+/// The result of checking a user name and password (FTP, SFTP or the web page).
+pub enum Login {
+    Ok(User),
+    Wrong,
+    /// Wrong, and the address is now banned.
+    Banned,
+    /// Right, but none of the user's folders exist.
+    NoFolders,
+}
+
 impl Shared {
+    /// Check a login and do the bookkeeping: log, failed-login bans, alerts.
+    /// With two-factor login on, `code` is the 6-digit code; when it is None the code
+    /// may be typed right after the password ("password123456") for FTP clients.
+    pub fn check_login(&self, session: u64, name: &str, password: &str, code: Option<&str>, ip: IpAddr, via: &str) -> Login {
+        let cfg = self.config.read().map(|c| c.clone()).unwrap_or_default();
+        let who = ip.to_string();
+        let ok = cfg.find_user(name).filter(|u| u.enabled).filter(|u| {
+            if u.totp_secret.is_empty() {
+                return u.check_password(password);
+            }
+            match code {
+                Some(c) => u.check_password(password) && super::totp::verify(&u.totp_secret, c),
+                None => super::totp::split_password_code(password)
+                    .is_some_and(|(p, c)| u.check_password(p) && super::totp::verify(&u.totp_secret, c)),
+            }
+        });
+        match ok {
+            Some(u) => {
+                let mounts = cfg.effective_mounts(u);
+                if !mounts.iter().any(|m| Path::new(&m.real_path).is_dir()) {
+                    let list: Vec<String> = mounts.iter().map(|m| m.real_path.clone()).collect();
+                    let list = if list.is_empty() { "no folders set up".to_string() } else { list.join(", ") };
+                    self.log(session, &who, LogKind::Err, format!("Login refused: none of the folders of {} exist ({list})", u.name));
+                    return Login::NoFolders;
+                }
+                let who = format!("{} ({ip})", u.name);
+                self.log(session, &who, LogKind::Ok, format!("Logged in as {} ({via})", u.name));
+                alerts::notify(&cfg, AlertKind::Login, format!("{} logged in from {ip} ({via})", u.name));
+                Login::Ok(u.clone())
+            }
+            None => {
+                self.log(session, &who, LogKind::Err, format!("Login failed for \"{name}\" ({via})"));
+                let banned = self.bans.lock().map(|mut b| b.record_failure(ip, &cfg)).unwrap_or(false);
+                if banned {
+                    let text = format!("Banned {ip} for {} minutes after {} failed logins (last tried user \"{name}\")", cfg.ban_minutes.max(1), cfg.ban_after_failed);
+                    alerts::notify(&cfg, AlertKind::Ban, text.clone());
+                    self.log(session, &who, LogKind::Err, text);
+                    return Login::Banned;
+                }
+                Login::Wrong
+            }
+        }
+    }
+
+    /// May this address connect now? (IP rules, bans, connection limit.) Logs refusals.
+    pub fn admit(&self, ip: IpAddr, via: &str) -> Result<(), &'static str> {
+        let (max, allowed) = self.config.read().map(|c| (c.max_connections, ipfilter::is_allowed(&c, ip))).unwrap_or((50, true));
+        let why = if !allowed {
+            Some(("Your address is not allowed to connect to this server.", "address blocked by the IP rules"))
+        } else if self.is_banned(ip) {
+            Some(("Too many failed logins from your address. Try again later.", "address is banned"))
+        } else if self.sessions.lock().map(|m| m.len()).unwrap_or(0) >= max {
+            Some(("Too many users connected, please try again later.", "too many connections"))
+        } else {
+            None
+        };
+        match why {
+            Some((to_client, log)) => {
+                self.log(0, &ip.to_string(), LogKind::Err, format!("Refused ({via}): {log}"));
+                Err(to_client)
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Add a connection to the dashboard list; `stream` is used to kick it.
+    pub fn register(&self, ip: IpAddr, stream: TcpStream, secure: bool) -> u64 {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut m) = self.sessions.lock() {
+            m.insert(id, SessionSlot { ip: ip.to_string(), user: String::new(), since: Instant::now(), secure, transfer: None, stream });
+        }
+        self.total_sessions.fetch_add(1, Ordering::Relaxed);
+        id
+    }
+
+    pub fn unregister(&self, id: u64) {
+        if let Ok(mut m) = self.sessions.lock() {
+            m.remove(&id);
+        }
+    }
+
+    pub fn set_session_user(&self, id: u64, user: &str) {
+        self.update_session(id, |s| s.user = user.to_string());
+    }
+
+    pub fn set_transfer(&self, id: u64, t: Option<TransferInfo>) {
+        self.update_session(id, |s| s.transfer = t);
+        (self.repaint)();
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+
+    pub fn logs(&self, session: u64, who: &str, kind: LogKind, text: impl Into<String>) {
+        self.log(session, who, kind, text);
+    }
+
+    /// Count bytes for the dashboard and apply the server-wide and the user's speed limit.
+    pub fn throttle(&self, upload: bool, user: Option<&User>, n: usize, own: &mut Bucket) {
+        let cfg = self.config();
+        let (ud, uu) = user.map(|u| cfg.user_limits(u)).unwrap_or((0, 0));
+        let (global, rate, user_rate) = if upload { (&self.limit_up, cfg.max_up_kbps * 1024, uu) } else { (&self.limit_down, cfg.max_down_kbps * 1024, ud) };
+        global.set_rate(rate);
+        global.throttle(n);
+        own.set_rate(user_rate);
+        let wait = own.take(n);
+        if !wait.is_zero() {
+            thread::sleep(wait);
+        }
+        let counter = if upload { &self.bytes_up } else { &self.bytes_down };
+        counter.fetch_add(n as u64, Ordering::Relaxed);
+    }
+
+    /// Add a line to the transfer history (if it is turned on).
+    #[allow(clippy::too_many_arguments)]
+    pub fn history(&self, user: &str, ip: &str, action: Action, path: &str, bytes: u64, started: Instant, ok: bool, note: &str) {
+        if !self.config().keep_history {
+            return;
+        }
+        history::record(&history::Entry {
+            time: chrono::Utc::now().timestamp(),
+            user: user.to_string(),
+            ip: ip.to_string(),
+            action,
+            path: path.to_string(),
+            bytes,
+            secs: started.elapsed().as_secs_f64(),
+            ok,
+            note: note.to_string(),
+        });
+    }
+
+    /// Bytes stored in the folders this user can upload to (measured at most every 5 minutes).
+    pub fn used_bytes(&self, user: &User) -> u64 {
+        let key = user.name.to_lowercase();
+        if let Some((at, n)) = self.usage.lock().ok().and_then(|m| m.get(&key).copied()) {
+            if at.elapsed() < Duration::from_secs(300) {
+                return n;
+            }
+        }
+        let n = disk_usage(&self.config().effective_mounts(user));
+        if let Ok(mut m) = self.usage.lock() {
+            m.insert(key, (Instant::now(), n));
+        }
+        n
+    }
+
+    pub fn adjust_usage(&self, user: &str, delta: i64) {
+        if let Ok(mut m) = self.usage.lock() {
+            if let Some(e) = m.get_mut(&user.to_lowercase()) {
+                e.1 = e.1.saturating_add_signed(delta);
+            }
+        }
+    }
+
+    pub fn forget_usage(&self, user: &str) {
+        if let Ok(mut m) = self.usage.lock() {
+            m.remove(&user.to_lowercase());
+        }
+    }
+
+    pub fn sessions_view(&self) -> Vec<SessionView> {
+        let mut v: Vec<SessionView> = self
+            .sessions
+            .lock()
+            .map(|m| {
+                m.iter()
+                    .map(|(id, s)| SessionView { id: *id, ip: s.ip.clone(), user: s.user.clone(), since: s.since, secure: s.secure, transfer: s.transfer.clone() })
+                    .collect()
+            })
+            .unwrap_or_default();
+        v.sort_by_key(|s| s.id);
+        v
+    }
+
+    pub fn kick(&self, id: u64) {
+        let found = match self.sessions.lock() {
+            Ok(m) => m.get(&id).map(|s| s.stream.shutdown(Shutdown::Both)).is_some(),
+            Err(_) => false,
+        };
+        if found {
+            self.log(id, "", LogKind::Info, "Disconnected by the administrator");
+        }
+    }
+
+    pub fn bans_list(&self) -> Vec<(String, u64)> {
+        self.bans.lock().map(|mut b| b.list()).unwrap_or_default()
+    }
+
+    pub fn unban(&self, ip: &str) {
+        if self.bans.lock().map(|mut b| b.unban(ip)).unwrap_or(false) {
+            self.log(0, "", LogKind::Info, format!("Unbanned {ip}"));
+        }
+    }
+
+    /// Replace the running settings (from the web page) and save them to disk.
+    pub fn change_config(&self, f: impl FnOnce(&mut ServerConfig)) -> Result<(), String> {
+        let mut cfg = ServerConfig::load();
+        f(&mut cfg);
+        cfg.save()?;
+        if let Ok(mut c) = self.config.write() {
+            *c = cfg;
+        }
+        Ok(())
+    }
+
+    pub fn tls_config(&self) -> Option<Arc<rustls::ServerConfig>> {
+        self.tls.clone()
+    }
+
+    /// A wrong password somewhere other than a user login (web administrator, share link):
+    /// counts towards the same ban.
+    pub fn record_failed_login(&self, ip: IpAddr, what: &str) {
+        let cfg = self.config();
+        if self.bans.lock().map(|mut b| b.record_failure(ip, &cfg)).unwrap_or(false) {
+            let text = format!("Banned {ip} for {} minutes after {} wrong passwords ({what})", cfg.ban_minutes.max(1), cfg.ban_after_failed);
+            alerts::notify(&cfg, AlertKind::Ban, text.clone());
+            self.log(0, &ip.to_string(), LogKind::Err, text);
+        }
+    }
+
+    pub fn is_banned(&self, ip: IpAddr) -> bool {
+        self.bans.lock().map(|mut b| b.is_banned(ip)).unwrap_or(false)
+    }
+
+    pub fn config(&self) -> ServerConfig {
+        self.config.read().map(|c| c.clone()).unwrap_or_default()
+    }
+
     fn log(&self, session: u64, who: &str, kind: LogKind, text: impl Into<String>) {
         let ev = LogEvent {
             time: chrono::Local::now().format("%H:%M:%S").to_string(),
@@ -120,25 +360,7 @@ pub struct ServerHandle {
 
 impl ServerHandle {
     pub fn sessions(&self) -> Vec<SessionView> {
-        let mut v: Vec<SessionView> = self
-            .shared
-            .sessions
-            .lock()
-            .map(|m| {
-                m.iter()
-                    .map(|(id, s)| SessionView {
-                        id: *id,
-                        ip: s.ip.clone(),
-                        user: s.user.clone(),
-                        since: s.since,
-                        secure: s.secure,
-                        transfer: s.transfer.clone(),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        v.sort_by_key(|s| s.id);
-        v
+        self.shared.sessions_view()
     }
 
     pub fn stats(&self) -> (u64, u64, u64) {
@@ -161,24 +383,16 @@ impl ServerHandle {
     }
 
     pub fn kick(&self, id: u64) {
-        let found = match self.shared.sessions.lock() {
-            Ok(m) => m.get(&id).map(|s| s.stream.shutdown(Shutdown::Both)).is_some(),
-            Err(_) => false,
-        };
-        if found {
-            self.shared.log(id, "", LogKind::Info, "Disconnected by the administrator");
-        }
+        self.shared.kick(id);
     }
 
     /// Currently banned addresses with the seconds left.
     pub fn bans(&self) -> Vec<(String, u64)> {
-        self.shared.bans.lock().map(|mut b| b.list()).unwrap_or_default()
+        self.shared.bans_list()
     }
 
     pub fn unban(&self, ip: &str) {
-        if self.shared.bans.lock().map(|mut b| b.unban(ip)).unwrap_or(false) {
-            self.shared.log(0, "", LogKind::Info, format!("Unbanned {ip}"));
-        }
+        self.shared.unban(ip);
     }
 
     pub fn stop(mut self) {
@@ -276,6 +490,21 @@ pub fn start_with_bans(
     }
 
     let mut threads = Vec::new();
+    {
+        let c = shared.config();
+        if c.sftp_enabled {
+            match super::sftpd::start(shared.clone(), &c) {
+                Ok(t) => threads.push(t),
+                Err(e) => shared.log(0, "", LogKind::Err, format!("SFTP could not start: {e}")),
+            }
+        }
+        if c.web_enabled {
+            match super::webd::start(shared.clone(), &c) {
+                Ok(t) => threads.push(t),
+                Err(e) => shared.log(0, "", LogKind::Err, format!("The web page could not start: {e}")),
+            }
+        }
+    }
     for l in listeners {
         l.set_nonblocking(true).map_err(|e| e.to_string())?;
         let sh = shared.clone();
@@ -694,49 +923,25 @@ impl Session {
                     self.reply(503, "Send USER first.")?;
                     return Ok(false);
                 };
-                let cfg = self.config();
-                let found = cfg.find_user(&name).cloned();
-                match found {
-                    Some(u) if u.enabled && u.check_password(arg) => {
-                        let mounts = cfg.effective_mounts(&u);
-                        if !mounts.iter().any(|m| Path::new(&m.real_path).is_dir()) {
-                            let list: Vec<String> = mounts.iter().map(|m| m.real_path.clone()).collect();
-                            let list = if list.is_empty() { "no folders set up".to_string() } else { list.join(", ") };
-                            self.log(LogKind::Err, format!("Login refused: none of the folders of {} exist ({list})", u.name));
-                            self.reply(530, "Your folders are not available. Ask the server owner.")?;
-                            return Ok(false);
-                        }
+                let ip = self.peer.ip().to_canonical();
+                match self.shared.check_login(self.id, &name, arg, None, ip, "FTP") {
+                    Login::Ok(u) => {
                         let display = u.name.clone();
-                        self.vfs = Vfs::new(mounts);
+                        self.vfs = Vfs::new(self.config().effective_mounts(&u));
                         self.user = Some(u);
                         self.cwd = "/".into();
                         self.shared.update_session(self.id, |s| s.user = display.clone());
-                        self.log(LogKind::Ok, format!("Logged in as {display}"));
-                        alerts::notify(&cfg, AlertKind::Login, format!("{display} logged in from {}", self.peer.ip().to_canonical()));
                         self.reply(230, "Logged in.")?;
                     }
-                    _ => {
+                    Login::NoFolders => {
+                        self.reply(530, "Your folders are not available. Ask the server owner.")?;
+                    }
+                    Login::Banned => {
+                        self.reply(421, "Too many failed logins. Your address is blocked for a while.")?;
+                        return Ok(true);
+                    }
+                    Login::Wrong => {
                         self.failed_logins += 1;
-                        self.log(LogKind::Err, format!("Login failed for \"{name}\""));
-                        let ip = self.peer.ip().to_canonical();
-                        let banned = self.shared.bans.lock().map(|mut b| b.record_failure(ip, &cfg)).unwrap_or(false);
-                        if banned {
-                            alerts::notify(
-                                &cfg,
-                                AlertKind::Ban,
-                                format!("Banned {ip} for {} minutes after {} failed logins (last tried user \"{name}\")", cfg.ban_minutes.max(1), cfg.ban_after_failed),
-                            );
-                            self.log(
-                                LogKind::Err,
-                                format!(
-                                    "Banned {ip} for {} minutes after {} failed logins",
-                                    cfg.ban_minutes.max(1),
-                                    cfg.ban_after_failed
-                                ),
-                            );
-                            self.reply(421, "Too many failed logins. Your address is blocked for a while.")?;
-                            return Ok(true);
-                        }
                         // Slow down password guessing.
                         thread::sleep(Duration::from_millis(800 * self.failed_logins as u64));
                         self.reply(530, "Login incorrect.")?;
@@ -1414,22 +1619,9 @@ impl Session {
         result
     }
 
-    /// Add a line to the transfer history (if it is turned on).
     fn record(&self, action: Action, path: &str, bytes: u64, started: Instant, ok: bool, note: &str) {
-        if !self.config().keep_history {
-            return;
-        }
-        history::record(&history::Entry {
-            time: chrono::Utc::now().timestamp(),
-            user: self.user.as_ref().map(|u| u.name.clone()).unwrap_or_default(),
-            ip: self.peer.ip().to_canonical().to_string(),
-            action,
-            path: path.to_string(),
-            bytes,
-            secs: started.elapsed().as_secs_f64(),
-            ok,
-            note: note.to_string(),
-        });
+        let user = self.user.as_ref().map(|u| u.name.clone()).unwrap_or_default();
+        self.shared.history(&user, &self.peer.ip().to_canonical().to_string(), action, path, bytes, started, ok, note);
     }
 
     /// An upload stopped by the rules or the quota: log, history, alert.
@@ -1440,40 +1632,19 @@ impl Session {
         alerts::notify(cfg, AlertKind::Refused, format!("Upload of {path} by {who} refused: {why}"));
     }
 
-    fn usage_key(&self) -> String {
-        self.user.as_ref().map(|u| u.name.to_lowercase()).unwrap_or_default()
-    }
-
-    /// Bytes stored in the folders this user can upload to (measured at most every 5 minutes).
     fn used_bytes(&self) -> u64 {
-        let key = self.usage_key();
-        if let Some(&(at, n)) = self.shared.usage.lock().ok().and_then(|m| m.get(&key).copied()).as_ref() {
-            if at.elapsed() < Duration::from_secs(300) {
-                return n;
-            }
-        }
-        let cfg = self.config();
-        let Some(u) = self.user.as_ref() else { return 0 };
-        let n = disk_usage(&cfg.effective_mounts(u));
-        if let Ok(mut m) = self.shared.usage.lock() {
-            m.insert(key, (Instant::now(), n));
-        }
-        n
+        self.user.as_ref().map_or(0, |u| self.shared.used_bytes(u))
     }
 
     fn adjust_usage(&self, delta: i64) {
-        let key = self.usage_key();
-        if let Ok(mut m) = self.shared.usage.lock() {
-            if let Some(e) = m.get_mut(&key) {
-                e.1 = e.1.saturating_add_signed(delta);
-            }
+        if let Some(u) = &self.user {
+            self.shared.adjust_usage(&u.name, delta);
         }
     }
 
     fn forget_usage(&self) {
-        let key = self.usage_key();
-        if let Ok(mut m) = self.shared.usage.lock() {
-            m.remove(&key);
+        if let Some(u) = &self.user {
+            self.shared.forget_usage(&u.name);
         }
     }
 
@@ -1592,11 +1763,10 @@ mod tests {
     #[test]
     fn quota_rules_and_history() {
         use super::super::config::{Mount, User};
-        let dir = std::env::temp_dir().join(format!("puirkle-quota-{}", std::process::id()));
+        let dir = super::super::config::test_dir().join("quota");
         let root = dir.join("root");
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("existing.bin"), vec![1u8; 200_000]).unwrap();
-        std::env::set_var("PUIRKLE_SERVER_DIR", &dir);
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let mut user = User { name: "q".into(), quota_mb: 1, ..Default::default() };
         user.set_password("pw");
@@ -1634,7 +1804,7 @@ mod tests {
         server.stop();
 
         let h = super::super::history::recent(100);
-        let kinds: Vec<(Action, bool)> = h.iter().rev().map(|e| (e.action, e.ok)).collect();
+        let kinds: Vec<(Action, bool)> = h.iter().rev().filter(|e| e.user == "q").map(|e| (e.action, e.ok)).collect();
         assert_eq!(
             kinds,
             vec![
@@ -1646,7 +1816,6 @@ mod tests {
                 (Action::Download, true),
             ]
         );
-        assert!(h.iter().all(|e| e.user == "q"));
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -28,6 +28,7 @@ enum Tab {
     Users,
     Groups,
     History,
+    Shares,
     Settings,
 }
 
@@ -93,6 +94,45 @@ pub struct ServerApp {
     /// Disk use of the selected user (measured in the background).
     usage_rx: Option<Receiver<(String, u64)>>,
     usage: Option<(String, u64)>,
+    /// Share links tab.
+    shares: Vec<super::shares::Share>,
+    share_days: u32,
+    share_max: u32,
+    share_pw: String,
+    /// Web administrator password, typed twice.
+    adm_pw: String,
+    adm_pw2: String,
+    /// SFTP host key fingerprint, shown in Settings.
+    sftp_fp: Option<String>,
+    /// server.json as last seen, to notice changes made on the web page.
+    cfg_seen: Option<SystemTime>,
+    cfg_checked: Instant,
+}
+
+/// Draw a QR code (for phone authenticator apps).
+fn qr_code(ui: &mut egui::Ui, text: &str, size: f32) {
+    let Ok(code) = qrcode::QrCode::new(text.as_bytes()) else { return };
+    let w = code.width();
+    let colors = code.to_colors();
+    let quiet = 2;
+    let n = w + quiet * 2;
+    let cell = (size / n as f32).floor().max(1.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(cell * n as f32, cell * n as f32), egui::Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 4.0, egui::Color32::WHITE);
+    for y in 0..w {
+        for x in 0..w {
+            if colors[y * w + x] == qrcode::Color::Dark {
+                let min = rect.min + egui::vec2((x + quiet) as f32 * cell, (y + quiet) as f32 * cell);
+                p.rect_filled(egui::Rect::from_min_size(min, egui::vec2(cell, cell)), 0.0, egui::Color32::BLACK);
+            }
+        }
+    }
+}
+
+/// The secret in groups of four, for typing into an app by hand.
+fn grouped(secret: &str) -> String {
+    secret.as_bytes().chunks(4).map(|c| String::from_utf8_lossy(c).into_owned()).collect::<Vec<_>>().join(" ")
 }
 
 fn lan_ip() -> Option<IpAddr> {
@@ -300,6 +340,15 @@ impl ServerApp {
             alert_test: None,
             usage_rx: None,
             usage: None,
+            shares: Vec::new(),
+            share_days: 7,
+            share_max: 0,
+            share_pw: String::new(),
+            adm_pw: String::new(),
+            adm_pw2: String::new(),
+            sftp_fp: None,
+            cfg_seen: std::fs::metadata(config::config_file()).and_then(|m| m.modified()).ok(),
+            cfg_checked: Instant::now(),
         };
         app.locked = app.config.has_window_password();
         app.check_firewall(&cc.egui_ctx);
@@ -358,9 +407,32 @@ impl ServerApp {
         }
     }
 
+    /// Users changed on the web page are written to server.json: show them here too.
+    fn watch_config(&mut self) {
+        if self.cfg_checked.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.cfg_checked = Instant::now();
+        let m = std::fs::metadata(config::config_file()).and_then(|m| m.modified()).ok();
+        if m.is_some() && m != self.cfg_seen {
+            self.cfg_seen = m;
+            let disk = ServerConfig::load();
+            self.config.users = disk.users;
+            if let Some(i) = self.user_sel {
+                if let Some(u) = self.config.users.get(i) {
+                    if u.name.eq_ignore_ascii_case(&self.user_edit.name) {
+                        self.user_edit.enabled = u.enabled;
+                        self.user_edit.totp_secret = u.totp_secret.clone();
+                    }
+                }
+            }
+        }
+    }
+
     fn save_config(&mut self) {
         match self.config.save() {
             Ok(()) => {
+                self.cfg_seen = std::fs::metadata(config::config_file()).and_then(|m| m.modified()).ok();
                 if let Some(h) = &self.server {
                     h.update_config(self.config.clone());
                 }
@@ -741,6 +813,7 @@ impl ServerApp {
                     (Tab::Users, tr("👤  Users")),
                     (Tab::Groups, tr("👥  Groups")),
                     (Tab::History, tr("🕘  History")),
+                    (Tab::Shares, tr("🔗  Share links")),
                     (Tab::Settings, tr("⚙  Settings")),
                 ] {
                     let sel = self.tab == t;
@@ -753,7 +826,13 @@ impl ServerApp {
                         if t == Tab::History {
                             self.history = super::history::recent(5000);
                         }
+                        if t == Tab::Shares {
+                            self.shares = super::shares::load();
+                        }
                         if t == Tab::Settings {
+                            if self.sftp_fp.is_none() {
+                                self.sftp_fp = super::sftpd::fingerprint();
+                            }
                             self.draft = self.config.clone();
                             self.fingerprint = config::certificate_fingerprint(&self.config);
                             self.acme_info = acme::cert_info();
@@ -907,6 +986,12 @@ impl ServerApp {
                 ui.label(RichText::new(a).monospace());
             }
             ui.label(RichText::new(format!("Protocol: {tls}. Log in with a user from the Users tab.")).color(muted()));
+            if self.config.sftp_enabled {
+                ui.label(RichText::new(trf("SFTP: the same addresses, port {}", &[&self.config.sftp_port])).monospace());
+            }
+            if self.config.web_enabled {
+                ui.label(RichText::new(trf("Web page: {}", &[&super::shares::base_url(&self.config, self.lan_ip)])).monospace());
+            }
         });
         ui.add_space(8.0);
 
@@ -1149,6 +1234,42 @@ impl ServerApp {
                 let _ = name;
                 ui.label(tr(""));
                 ui.label(RichText::new(trf("Now using {} in the folders this user can upload to", &[&crate::server::human_size(*used)])).small().color(muted()));
+                ui.end_row();
+            }
+
+            ui.label(tr("Two-factor login"));
+            ui.vertical(|ui| {
+                if u.totp_secret.is_empty() {
+                    if ui.button(tr("🔐 Turn on…")).clicked() {
+                        u.totp_secret = super::totp::new_secret();
+                    }
+                    ui.label(RichText::new(tr("Also asks for a 6-digit code from a phone app.")).small().color(muted()));
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(tr("On")).color(ok()).strong());
+                        if ui.button(tr("Turn off")).clicked() {
+                            u.totp_secret.clear();
+                        }
+                    });
+                }
+            });
+            ui.end_row();
+            if !u.totp_secret.is_empty() {
+                ui.label(tr(""));
+                ui.horizontal(|ui| {
+                    let name = if u.name.trim().is_empty() { "user" } else { u.name.trim() };
+                    qr_code(ui, &super::totp::otpauth_uri(&u.totp_secret, name, "PuirkleFTP Server"), 150.0);
+                    ui.vertical(|ui| {
+                        ui.set_max_width(300.0);
+                        ui.label(RichText::new(tr("Scan this with Google Authenticator, Microsoft Authenticator, 2FAS or a similar app, then click 💾 Save user.")).small());
+                        ui.label(RichText::new(grouped(&u.totp_secret)).monospace().small());
+                        ui.label(
+                            RichText::new(tr("FTP: type the code right after the password (password123456). SFTP and the web page ask for it."))
+                                .small()
+                                .color(muted()),
+                        );
+                    });
+                });
                 ui.end_row();
             }
 
@@ -1567,6 +1688,35 @@ impl ServerApp {
             });
             ui.end_row();
 
+            ui.label(tr("SFTP"));
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut d.sftp_enabled, tr("Also offer SFTP (file transfer over SSH) on port"));
+                    ui.add(egui::DragValue::new(&mut d.sftp_port).range(1..=65535));
+                });
+                if let Some(fp) = &self.sftp_fp {
+                    ui.label(RichText::new(trf("Server key: {}", &[fp])).small().monospace().color(muted()));
+                }
+            });
+            ui.end_row();
+
+            ui.label(tr("Web page"));
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut d.web_enabled, tr("Web page for users and share links, on port"));
+                    ui.add(egui::DragValue::new(&mut d.web_port).range(1..=65535));
+                });
+                ui.add_enabled_ui(d.web_enabled, |ui| {
+                    ui.add_enabled(d.tls != TlsMode::Off, egui::Checkbox::new(&mut d.web_https, tr("Use HTTPS (the server's certificate)")));
+                    ui.checkbox(&mut d.web_users, tr("Users can sign in to see and download their files and make share links"));
+                    ui.horizontal(|ui| {
+                        ui.label(tr("Public address"));
+                        ui.add(egui::TextEdit::singleline(&mut d.public_url).hint_text(tr("e.g. https://ftp.example.com:8080 (for share links)")).desired_width(280.0));
+                    });
+                });
+            });
+            ui.end_row();
+
             ui.label(tr("Upload rules"));
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
@@ -1604,7 +1754,12 @@ impl ServerApp {
         ui.add_space(10.0);
         let network_changed = self.draft.port != self.config.port
             || self.draft.listen_ip != self.config.listen_ip
-            || self.draft.tls != self.config.tls;
+            || self.draft.tls != self.config.tls
+            || self.draft.sftp_enabled != self.config.sftp_enabled
+            || self.draft.sftp_port != self.config.sftp_port
+            || self.draft.web_enabled != self.config.web_enabled
+            || self.draft.web_port != self.config.web_port
+            || self.draft.web_https != self.config.web_https;
         let service = self.service_active();
         ui.horizontal(|ui| {
             if ui.add(accent_button(tr("💾 Save settings"))).clicked() {
@@ -1642,6 +1797,8 @@ impl ServerApp {
             self.fetch_certificate(ui.ctx());
         }
         ui.add_space(14.0);
+        self.web_admin_section(ui);
+        ui.add_space(14.0);
         self.alerts_section(ui);
         ui.add_space(14.0);
         self.appearance_section(ui);
@@ -1668,6 +1825,166 @@ impl ServerApp {
                 Ok(()) => self.info(LogKind::Ok, "Removed from the Start menu."),
                 Err(e) => self.info(LogKind::Err, format!("Could not change the Start menu shortcut: {e}")),
             }
+        }
+    }
+
+    fn web_admin_section(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new(tr("Web page administrator")).strong());
+        egui::Frame::none().fill(pane_bg()).rounding(8.0).inner_margin(12.0).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let has = self.config.has_web_admin();
+            ui.label(
+                RichText::new(tr("With a password set, you can sign in to the web page as administrator to see connections, kick users, unban addresses, turn accounts on or off, and see the history and all share links."))
+                    .color(muted()),
+            );
+            ui.add_space(6.0);
+            egui::Grid::new("web_admin").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                ui.label(tr(if has { "New password" } else { "Password" }));
+                ui.add(egui::TextEdit::singleline(&mut self.adm_pw).password(true).desired_width(220.0));
+                ui.end_row();
+                ui.label(tr("Type it again"));
+                ui.add(egui::TextEdit::singleline(&mut self.adm_pw2).password(true).desired_width(220.0));
+                ui.end_row();
+            });
+            if !self.adm_pw2.is_empty() && self.adm_pw != self.adm_pw2 {
+                ui.label(RichText::new(tr("The two passwords are different.")).color(warn()));
+            }
+            ui.horizontal(|ui| {
+                let ok = self.adm_pw.len() >= 8 && self.adm_pw == self.adm_pw2;
+                if ui
+                    .add_enabled(ok, accent_button(tr(if has { "Change password" } else { "Set password" })))
+                    .on_disabled_hover_text(tr("At least 8 characters"))
+                    .clicked()
+                {
+                    let pw = std::mem::take(&mut self.adm_pw);
+                    self.adm_pw2.clear();
+                    self.config.set_web_admin_password(&pw);
+                    self.save_config();
+                    self.info(LogKind::Ok, tr("Web administrator password saved"));
+                }
+                if has && ui.add(danger_button(tr("Remove password"))).clicked() {
+                    self.config.set_web_admin_password("");
+                    self.config.web_admin_totp.clear();
+                    self.save_config();
+                    self.info(LogKind::Ok, tr("Web administrator sign-in turned off"));
+                }
+            });
+            if has {
+                ui.add_space(6.0);
+                if self.config.web_admin_totp.is_empty() {
+                    if ui.button(tr("🔐 Turn on two-factor login for the administrator")).clicked() {
+                        self.config.web_admin_totp = super::totp::new_secret();
+                        self.save_config();
+                    }
+                } else {
+                    ui.horizontal(|ui| {
+                        qr_code(ui, &super::totp::otpauth_uri(&self.config.web_admin_totp, "admin", "PuirkleFTP Server"), 140.0);
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(tr("Two-factor login is on. Scan this with your authenticator app.")).small());
+                            ui.label(RichText::new(grouped(&self.config.web_admin_totp)).monospace().small());
+                            if ui.button(tr("Turn off")).clicked() {
+                                self.config.web_admin_totp.clear();
+                                self.save_config();
+                            }
+                        });
+                    });
+                }
+            }
+            self.draft.web_admin_salt = self.config.web_admin_salt.clone();
+            self.draft.web_admin_hash = self.config.web_admin_hash.clone();
+            self.draft.web_admin_totp = self.config.web_admin_totp.clone();
+        });
+    }
+
+    fn shares_tab(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new(tr("Share links")).strong().size(16.0));
+        ui.label(
+            RichText::new(tr("Anyone with a link can download that one file from the web page. Users can make links for their own files on the web page."))
+                .color(muted()),
+        );
+        if !self.config.web_enabled {
+            ui.label(RichText::new(tr("⚠ The web page is off. Turn it on under Settings, or links will not open.")).color(warn()));
+        }
+        ui.add_space(6.0);
+        egui::Frame::none().fill(pane_bg()).rounding(8.0).inner_margin(10.0).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(tr("Ends after"));
+                ui.add(egui::DragValue::new(&mut self.share_days).range(0..=3650).suffix(tr(" days")));
+                ui.label(tr("Most downloads"));
+                ui.add(egui::DragValue::new(&mut self.share_max).range(0..=1_000_000));
+                ui.label(tr("Password"));
+                ui.add(egui::TextEdit::singleline(&mut self.share_pw).password(true).hint_text(tr("optional")).desired_width(120.0));
+                if ui.add(accent_button(tr("📄 Share a file on this PC…"))).clicked() {
+                    if let Some(f) = rfd::FileDialog::new().pick_file() {
+                        let shown = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        match super::shares::create("", &f.display().to_string(), &shown, self.share_days, self.share_max, &self.share_pw) {
+                            Ok(s) => {
+                                let link = super::shares::link(&super::shares::base_url(&self.config, self.lan_ip), &s.token);
+                                ui.ctx().copy_text(link.clone());
+                                self.info(LogKind::Ok, trf("Link copied: {}", &[&link]));
+                                self.share_pw.clear();
+                                self.shares = super::shares::load();
+                            }
+                            Err(e) => self.info(LogKind::Err, e),
+                        }
+                    }
+                }
+            });
+            ui.label(RichText::new(tr("0 days = never ends, 0 downloads = no limit.")).small().color(muted()));
+        });
+        ui.add_space(8.0);
+        if self.shares.is_empty() {
+            ui.label(RichText::new(tr("No share links yet.")).color(muted()));
+            return;
+        }
+        let base = super::shares::base_url(&self.config, self.lan_ip);
+        let now = chrono::Utc::now().timestamp();
+        let mut remove = None;
+        let mut copy = None;
+        egui::Grid::new("shares").striped(true).num_columns(6).spacing([12.0, 6.0]).show(ui, |ui| {
+            for h in ["File", "Made by", "Ends", "Downloads", "", ""] {
+                ui.label(RichText::new(tr(h)).strong());
+            }
+            ui.end_row();
+            let mut list: Vec<&super::shares::Share> = self.shares.iter().collect();
+            list.sort_by_key(|s| std::cmp::Reverse(s.created));
+            for s in list {
+                let mut name = RichText::new(if s.shown_as.is_empty() { s.file_name() } else { s.shown_as.clone() });
+                if s.unusable(now).is_some() {
+                    name = name.strikethrough().color(muted());
+                }
+                let r = ui.label(name);
+                if let Some(why) = s.unusable(now) {
+                    r.on_hover_text(tr(why));
+                } else {
+                    r.on_hover_text(&s.real_path);
+                }
+                ui.label(if s.owner.is_empty() { tr("you").to_string() } else { s.owner.clone() });
+                ui.label(if s.expires == 0 {
+                    tr("never").to_string()
+                } else {
+                    chrono::DateTime::from_timestamp(s.expires, 0).map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default()
+                });
+                ui.label(if s.max_downloads > 0 { format!("{} / {}", s.downloads, s.max_downloads) } else { s.downloads.to_string() });
+                if ui.button(tr("📋 Copy link")).clicked() {
+                    copy = Some(super::shares::link(&base, &s.token));
+                }
+                if ui.add(danger_button(tr("🗑"))).on_hover_text(tr("Delete")).clicked() {
+                    remove = Some(s.token.clone());
+                }
+                ui.end_row();
+            }
+        });
+        if let Some(link) = copy {
+            ui.ctx().copy_text(link.clone());
+            self.info(LogKind::Ok, trf("Link copied: {}", &[&link]));
+        }
+        if let Some(t) = remove {
+            if let Err(e) = super::shares::delete(&t, None) {
+                self.info(LogKind::Err, e);
+            }
+            self.shares = super::shares::load();
         }
     }
 
@@ -1934,6 +2251,7 @@ impl ServerApp {
 
 impl eframe::App for ServerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.watch_config();
         self.poll_service(ctx);
         self.updater.ui(ctx, Some("Connected users will be disconnected when the server restarts."));
         self.poll_firewall();
@@ -1952,6 +2270,7 @@ impl eframe::App for ServerApp {
                     Tab::Users => self.users(ui),
                     Tab::Groups => self.groups(ui),
                     Tab::History => self.history_tab(ui),
+                    Tab::Shares => self.shares_tab(ui),
                     Tab::Settings => self.settings(ui),
                 });
             });

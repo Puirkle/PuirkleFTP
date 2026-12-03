@@ -1,6 +1,6 @@
 [package]
 name = "puirkle-ftp"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 description = "PuirkleFTP - a simple, friendly FTP / FTPS / SFTP client and FTP server"
 
@@ -42,6 +42,9 @@ sha2 = "0.10"
 getrandom = "0.2"
 # Auto-update
 ureq = { version = "2", features = ["json"] }
+hmac = "0.12"
+sha1 = "0.10"
+qrcode = { version = "0.14", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.7"

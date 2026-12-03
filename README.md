@@ -4,8 +4,8 @@ A simple, friendly file transfer client and server for Windows, written in Rust.
 
 - **PuirkleFTP** is the client. It speaks **FTP, FTPS and SFTP**. Your computer is on the
   left, the server is on the right, and transfers are at the bottom, like FileZilla but less cluttered.
-- **PuirkleFTP Server** is an **FTP / FTPS server** with a small window for users, folders
-  and permissions.
+- **PuirkleFTP Server** is an **FTP / FTPS / SFTP server** with a small window for users, folders
+  and permissions, plus a web page for downloads, share links and remote administration.
 
 Both programs update themselves from this repository's releases.
 
@@ -103,7 +103,18 @@ are encrypted the first time this version starts.
 4. **History** lists every upload, download, delete and refused upload: time, user, address, file
    and size. Filter it, or **Export CSV…** for Excel. It is kept in `history.jsonl` in the settings
    folder (turn it off under Settings).
-5. Under **Settings** you can change:
+5. **Two-factor login** (per user, under Users): click *Turn on…*, scan the QR code with an
+   authenticator app (Google Authenticator, Microsoft Authenticator, 2FAS…) and save the user. From
+   then on the user also needs the 6-digit code from the app:
+   - FTP / FTPS: type the code right after the password, e.g. password `s3cret` and code `123456`
+     → type `s3cret123456` as the password.
+   - SFTP: the client asks for the code after the password (or use the same password+code form).
+   - Web page: there is a box for the code.
+6. **Share links**: pick a file on the server PC and get a link anyone can open in a browser to
+   download it. A link can end after some days, after a number of downloads, and can need a
+   password. The link is copied to the clipboard; the tab lists all links (including those users
+   made on the web page) with *Copy link* and delete. Links need the web page to be on.
+7. Under **Settings** you can change:
    - the port (default 21), and whether only this PC or the whole network can connect
    - encryption: plain FTP, FTP and FTPS, or FTPS only. A self-signed certificate is made
      automatically; in PuirkleFTP, pick *FTPS (allow self-signed)*.
@@ -125,6 +136,19 @@ are encrypted the first time this version starts.
      ones that may (such as `*.jpg; *.pdf`), and the largest file allowed. Renaming a file into a
      blocked name is refused too.
    - passive ports, public IP, connection limit, welcome message, and start on launch
+   - **SFTP**: also serve the same users and folders over SFTP (SSH), on port 2222 by default.
+     The server's key is made the first time and kept in `sftp-host-key`; its fingerprint is shown
+     so users can check it when their program asks the first time.
+   - **Web page** (port 8080 by default, HTTPS with the server's certificate when FTPS is on):
+     - users sign in to browse and download their files and make share links for them
+       (turn this off to keep the page for share links only)
+     - with a **web page administrator** password set, you can sign in as administrator to see who
+       is connected, kick them, unban addresses, turn accounts on or off, reset a user's password or
+       two-factor login, see the history, and see or delete every share link. The administrator can
+       have two-factor login too.
+     - *Public address* is the start of share links, for example `https://ftp.example.com:8080`.
+       Left empty, links use the public IP or this PC's network address.
+     - wrong passwords on the web page count towards the same ban as FTP.
    - **Notifications** to a Discord webhook, a Telegram bot, or any webhook that takes JSON
      `{"text": "…"}`: when an address is banned, an upload is refused, something goes wrong (such as
      a certificate that cannot be renewed), and optionally on every login or upload. *Send a test*
@@ -143,7 +167,7 @@ are encrypted the first time this version starts.
      because the service runs that exact file.
 
 To let people connect from the internet, also forward the port and the passive port range
-(50000–50100 by default) on your router, or open them in your cloud provider's firewall.
+(50000–50100 by default), plus the SFTP and web page ports if you use them, on your router, or open them in your cloud provider's firewall.
 
 Server settings are kept in `%ProgramData%\PuirkleFTP\server.json`, with `server.log` and
 `status.json` next to it. Settings from older versions in `%APPDATA%` are copied there once. User
@@ -268,6 +292,10 @@ download) and needs only an empty start folder. Set `PUIRKLE_TEST_ACTIVE=1` to u
 | `src/server/config.rs` | Server settings, users, certificate |
 | `src/server/ui.rs` | Server window |
 | `src/server/vfs.rs` | Users' folders (mounts) and permissions |
+| `src/server/sftpd.rs` | The SFTP server (russh + russh-sftp), same users and folders |
+| `src/server/webd.rs`, `src/server/web/` | The web page: users' files, share links, administrator |
+| `src/server/shares.rs` | Share links (shares.json) |
+| `src/server/totp.rs` | Two-factor login codes (TOTP, RFC 6238) |
 | `src/server/history.rs` | Transfer history (history.jsonl, CSV export) |
 | `src/server/alerts.rs` | Notifications to Discord, Telegram and webhooks |
 | `src/server/ipfilter.rs` | IP allow / deny rules and auto-ban |

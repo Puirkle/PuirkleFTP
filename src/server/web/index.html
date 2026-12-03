@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PuirkleFTP Server</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header>
+  <span class="brand">PuirkleFTP</span>
+  <nav id="nav"></nav>
+  <span id="who"></span>
+  <button id="logout" class="ghost" hidden data-t="Sign out">Sign out</button>
+</header>
+
+<main id="login" class="card narrow" hidden>
+  <h1 data-t="Sign in">Sign in</h1>
+  <div class="tabs" id="login-kind">
+    <button data-kind="user" class="on" data-t="User">User</button>
+    <button data-kind="admin" data-t="Administrator">Administrator</button>
+  </div>
+  <form id="login-form">
+    <label id="name-row"><span data-t="User name">User name</span><input id="name" autocomplete="username" autofocus></label>
+    <label><span data-t="Password">Password</span><input id="password" type="password" autocomplete="current-password"></label>
+    <label id="code-row" hidden><span data-t="Code from your authenticator app">Code from your authenticator app</span><input id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6"></label>
+    <p id="login-error" class="err"></p>
+    <button data-t="Sign in">Sign in</button>
+  </form>
+</main>
+
+<main id="app" hidden></main>
+
+<div id="dialog" class="overlay" hidden><div class="card" id="dialog-body"></div></div>
+<script src="/app.js"></script>
+</body>
+</html>
