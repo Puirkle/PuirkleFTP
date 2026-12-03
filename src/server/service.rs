@@ -161,7 +161,11 @@ mod imp {
         if !matches!(svc.query_status().map(|s| s.current_state), Ok(ServiceState::Running)) {
             svc.start(&[] as &[&OsStr]).map_err(msg)?;
         }
-        Ok("The Windows service is installed and started.".into())
+        // The service is useless if the firewall keeps everyone out; we are elevated now anyway.
+        Ok(match crate::server::firewall::open() {
+            Ok(_) => "The Windows service is installed and started, and Windows Firewall lets other computers connect.".into(),
+            Err(e) => format!("The Windows service is installed and started. {e}"),
+        })
     }
 
     fn wait_for(svc: &windows_service::service::Service, want: ServiceState) {

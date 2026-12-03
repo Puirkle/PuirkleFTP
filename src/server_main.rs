@@ -20,6 +20,10 @@ Usage:
   PuirkleFTP-Server --uninstall-service stop and remove the Windows service (needs admin)
   PuirkleFTP-Server --start-service     start the installed Windows service (needs admin)
   PuirkleFTP-Server --stop-service      stop the Windows service (needs admin)
+  PuirkleFTP-Server --open-firewall     let other computers through Windows Firewall (needs admin)
+  PuirkleFTP-Server --close-firewall    remove that Windows Firewall rule (needs admin)
+  PuirkleFTP-Server --reset-window-password
+                                        remove the password that locks the server window
   PuirkleFTP-Server --service           used by Windows to run the service
 
 Settings live in %ProgramData%\\PuirkleFTP\\server.json
@@ -65,6 +69,20 @@ fn main() -> eframe::Result<()> {
         Some("--stop-service") => {
             attach_console();
             finish(server::service::stop_service(), true);
+        }
+        Some("--reset-window-password") => {
+            attach_console();
+            let mut cfg = server::config::ServerConfig::load();
+            cfg.set_window_password("");
+            finish(cfg.save().map(|_| "The window password was removed.".to_string()), false);
+        }
+        Some("--open-firewall") => {
+            attach_console();
+            finish(server::firewall::open(), true);
+        }
+        Some("--close-firewall") => {
+            attach_console();
+            finish(server::firewall::close(), true);
         }
         _ => {}
     }

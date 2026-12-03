@@ -15,6 +15,7 @@ use super::runner::{self, Status};
 
 /// Name of the Start menu shortcut.
 const START_MENU_NAME: &str = "PuirkleFTP Server";
+use super::firewall::{self, FwState};
 use super::service::{self, SvcState};
 use crate::theme::*;
 use crate::update::Updater;
@@ -61,6 +62,23 @@ pub struct ServerApp {
     svc_read: Instant,
     /// An elevated helper we started: its flag and when.
     svc_action: Option<(String, SystemTime)>,
+    /// Windows Firewall rule state, checked in the background.
+    fw: FwState,
+    fw_rx: Option<Receiver<FwState>>,
+    /// Open the firewall as soon as the check says it is needed (set when the server starts).
+    fw_auto: bool,
+    /// Asked once this session already (don't show Windows' question at every start).
+    fw_asked: bool,
+    /// The window password was not entered yet (the server itself keeps running).
+    locked: bool,
+    unlock_input: String,
+    unlock_error: Option<String>,
+    failed_unlocks: u32,
+    /// After a wrong password, wait until then before trying again.
+    unlock_after: Instant,
+    /// Settings tab: new window password, typed twice.
+    pw_new: String,
+    pw_confirm: String,
 }
 
 fn lan_ip() -> Option<IpAddr> {
@@ -248,7 +266,20 @@ impl ServerApp {
             svc_log: Vec::new(),
             svc_read: Instant::now() - Duration::from_secs(10),
             svc_action: None,
+            fw: FwState::Checking,
+            fw_rx: None,
+            fw_auto: false,
+            fw_asked: false,
+            locked: false,
+            unlock_input: String::new(),
+            unlock_error: None,
+            failed_unlocks: 0,
+            unlock_after: Instant::now(),
+            pw_new: String::new(),
+            pw_confirm: String::new(),
         };
+        app.locked = app.config.has_window_password();
+        app.check_firewall(&cc.egui_ctx);
         if app.config.users.is_empty() {
             app.tab = Tab::Users;
         }
@@ -285,6 +316,8 @@ impl ServerApp {
                 self.running_port = self.config.port;
                 self.server = Some(h);
                 self.error = None;
+                self.fw_auto = true;
+                self.auto_open_firewall();
                 if self.config.users.iter().all(|u| !u.enabled) {
                     self.info(LogKind::Err, "No enabled users yet: add one on the Users tab so people can log in.");
                 }
@@ -313,7 +346,162 @@ impl ServerApp {
         }
     }
 
-    // ----- Windows service -------------------------------------------------
+    // ----- Window password -------------------------------------------------
+
+    fn lock_screen(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(Color32::from_rgb(19, 18, 26)).inner_margin(14.0))
+            .show(ctx, |ui| {
+                ui.add_space(ui.available_height() * 0.25);
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new("PuirkleFTP Server is locked").size(22.0).strong());
+                    ui.add_space(4.0);
+                    let running = self.server.is_some() || self.service_active();
+                    ui.label(
+                        RichText::new(if running {
+                            "The server keeps running. Enter the window password to change users and settings."
+                        } else {
+                            "Enter the window password to open the server window."
+                        })
+                        .color(MUTED),
+                    );
+                    ui.add_space(12.0);
+                    let wait = self.unlock_after.saturating_duration_since(Instant::now());
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut self.unlock_input)
+                            .password(true)
+                            .hint_text("Window password")
+                            .desired_width(260.0),
+                    );
+                    if !r.has_focus() && self.unlock_input.is_empty() {
+                        r.request_focus();
+                    }
+                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    ui.add_space(8.0);
+                    let can_try = wait.is_zero() && !self.unlock_input.is_empty();
+                    let clicked = ui.add_enabled(can_try, accent_button("Unlock")).clicked();
+                    if (clicked || enter) && can_try {
+                        if self.config.check_window_password(&self.unlock_input) {
+                            self.locked = false;
+                            self.failed_unlocks = 0;
+                            self.unlock_error = None;
+                        } else {
+                            // Slow down guessing: 1, 2, 4 … up to 30 seconds.
+                            self.failed_unlocks += 1;
+                            let secs = (1u64 << self.failed_unlocks.min(5)).min(30);
+                            self.unlock_after = Instant::now() + Duration::from_secs(secs);
+                            self.unlock_error = Some("Wrong password.".into());
+                        }
+                        self.unlock_input.clear();
+                    }
+                    if let Some(e) = &self.unlock_error {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(e).color(WARN));
+                    }
+                    if !wait.is_zero() {
+                        ui.label(RichText::new(format!("Try again in {} s", wait.as_secs() + 1)).color(MUTED));
+                        ctx.request_repaint_after(Duration::from_millis(250));
+                    }
+                    ui.add_space(18.0);
+                    ui.label(
+                        RichText::new(
+                            "Forgot it? An administrator can run  PuirkleFTP-Server.exe --reset-window-password",
+                        )
+                        .small()
+                        .color(MUTED),
+                    );
+                });
+            });
+    }
+
+    fn window_password_section(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Window password").strong());
+        egui::Frame::none().fill(PANE_BG).rounding(8.0).inner_margin(12.0).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let has = self.config.has_window_password();
+            ui.label(
+                RichText::new(if has {
+                    "This window asks for a password when it opens, so other people using this PC cannot \
+                     change users or settings. The server and the service keep running while it is locked."
+                } else {
+                    "Ask for a password when this window opens, so other people using this PC cannot \
+                     change users or settings. The server keeps running while the window is locked."
+                })
+                .color(MUTED),
+            );
+            ui.add_space(6.0);
+            egui::Grid::new("window_pw").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                ui.label(if has { "New password" } else { "Password" });
+                ui.add(egui::TextEdit::singleline(&mut self.pw_new).password(true).desired_width(220.0));
+                ui.end_row();
+                ui.label("Type it again");
+                ui.add(egui::TextEdit::singleline(&mut self.pw_confirm).password(true).desired_width(220.0));
+                ui.end_row();
+            });
+            let mismatch = !self.pw_confirm.is_empty() && self.pw_new != self.pw_confirm;
+            if mismatch {
+                ui.label(RichText::new("The two passwords are different.").color(WARN));
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let ok = !self.pw_new.is_empty() && self.pw_new == self.pw_confirm;
+                if ui.add_enabled(ok, accent_button(if has { "Change password" } else { "Set password" })).clicked() {
+                    let pw = std::mem::take(&mut self.pw_new);
+                    self.pw_confirm.clear();
+                    self.config.set_window_password(&pw);
+                    self.draft.window_salt = self.config.window_salt.clone();
+                    self.draft.window_hash = self.config.window_hash.clone();
+                    self.save_config();
+                    self.info(LogKind::Ok, "Window password saved. It is asked for the next time this window opens.");
+                }
+                if has {
+                    if ui.button("Lock now").clicked() {
+                        self.locked = true;
+                    }
+                    if ui.add(danger_button("Remove password")).clicked() {
+                        self.config.set_window_password("");
+                        self.draft.window_salt.clear();
+                        self.draft.window_hash.clear();
+                        self.save_config();
+                        self.info(LogKind::Ok, "Window password removed.");
+                    }
+                }
+            });
+        });
+    }
+
+    // ----- Windows Firewall ------------------------------------------------
+
+    fn check_firewall(&mut self, ctx: &egui::Context) {
+        let (tx, rx) = channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(firewall::status());
+            ctx.request_repaint();
+        });
+        self.fw = FwState::Checking;
+        self.fw_rx = Some(rx);
+    }
+
+    fn poll_firewall(&mut self) {
+        if let Some(state) = self.fw_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.fw = state;
+            self.fw_rx = None;
+            self.auto_open_firewall();
+        }
+    }
+
+    /// When the server runs and the firewall keeps other computers out, open it once
+    /// (Windows asks for administrator rights).
+    fn auto_open_firewall(&mut self) {
+        if !self.fw_auto || self.fw_asked || !self.fw.needs_opening() || self.svc_action.is_some() {
+            return;
+        }
+        self.fw_auto = false;
+        self.fw_asked = true;
+        self.info(LogKind::Info, "Windows Firewall blocks other computers; opening it (Windows asks for administrator rights).");
+        self.service_command("--open-firewall");
+    }
 
     /// Run this program elevated with a service flag; Windows asks the user first.
     fn service_command(&mut self, flag: &str) {
@@ -358,6 +546,12 @@ impl ServerApp {
                 self.svc_action = None;
                 self.svc_checked = Instant::now() - Duration::from_secs(10);
                 self.info(kind, message);
+                if matches!(flag.as_str(), "--open-firewall" | "--close-firewall" | "--install-service") {
+                    self.check_firewall(ctx);
+                } else {
+                    // e.g. the service was just started: open the firewall if it still blocks.
+                    self.auto_open_firewall();
+                }
             } else if when.elapsed().map(|d| d > Duration::from_secs(60)).unwrap_or(true) {
                 self.svc_action = None;
                 self.info(LogKind::Err, format!("No answer from the helper ({flag}); check the service state below."));
@@ -558,6 +752,21 @@ impl ServerApp {
             });
             return;
         };
+
+        if self.fw.needs_opening() {
+            egui::Frame::none().fill(Color32::from_rgb(70, 52, 20)).rounding(8.0).inner_margin(10.0).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Windows Firewall blocks other computers from connecting.").color(WARN).strong());
+                    ui.add_enabled_ui(self.svc_action.is_none(), |ui| {
+                        if ui.add(accent_button("Open firewall")).clicked() {
+                            self.service_command("--open-firewall");
+                        }
+                    });
+                });
+            });
+            ui.add_space(8.0);
+        }
 
         // Speed, averaged over ~1 second.
         let (t0, d0, u0, sd, su) = self.speed;
@@ -1190,6 +1399,10 @@ impl ServerApp {
                 .color(MUTED),
         );
         ui.add_space(14.0);
+        self.window_password_section(ui);
+        ui.add_space(14.0);
+        self.firewall_section(ui);
+        ui.add_space(14.0);
         self.service_section(ui);
         ui.add_space(14.0);
         let mut on = crate::shortcut::is_present(START_MENU_NAME);
@@ -1209,6 +1422,51 @@ impl ServerApp {
                 Err(e) => self.info(LogKind::Err, format!("Could not change the Start menu shortcut: {e}")),
             }
         }
+    }
+
+    fn firewall_section(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Windows Firewall").strong());
+        egui::Frame::none().fill(PANE_BG).rounding(8.0).inner_margin(12.0).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new(
+                    "Lets other computers through Windows Firewall to this program, on every port it uses \
+                     (the FTP port and the passive ports). This is done automatically when the server or the \
+                     service starts. A router or cloud firewall in front of this PC must be opened separately.",
+                )
+                .color(MUTED),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label("State:");
+                let c = match self.fw {
+                    FwState::Open => OK,
+                    FwState::Checking => Color32::from_gray(200),
+                    _ => WARN,
+                };
+                ui.label(RichText::new(self.fw.label()).color(c).strong());
+                if self.fw == FwState::Checking {
+                    ui.spinner();
+                }
+            });
+            ui.add_space(4.0);
+            let busy = self.svc_action.is_some() || self.fw == FwState::Checking;
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(!busy, |ui| {
+                    if self.fw == FwState::Open {
+                        if ui.add(danger_button("Remove rule")).clicked() {
+                            self.service_command("--close-firewall");
+                        }
+                    } else if ui.add(accent_button("Open firewall")).clicked() {
+                        self.service_command("--open-firewall");
+                    }
+                    if ui.button("Check again").clicked() {
+                        let ctx = ui.ctx().clone();
+                        self.check_firewall(&ctx);
+                    }
+                });
+            });
+        });
     }
 
     fn service_section(&mut self, ui: &mut egui::Ui) {
@@ -1260,6 +1518,7 @@ impl ServerApp {
                                     if self.server.is_some() {
                                         self.stop();
                                     }
+                                    self.fw_auto = true;
                                     self.service_command("--start-service");
                                 }
                             }
@@ -1279,6 +1538,11 @@ impl eframe::App for ServerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_service(ctx);
         self.updater.ui(ctx, Some("Connected users will be disconnected when the server restarts."));
+        self.poll_firewall();
+        if self.locked {
+            self.lock_screen(ctx);
+            return;
+        }
         self.header(ctx);
         self.tabs(ctx);
         self.log_panel(ctx);

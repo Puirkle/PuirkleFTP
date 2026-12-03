@@ -72,6 +72,10 @@ Name: "{autodesktop}\PuirkleFTP"; Filename: "{app}\PuirkleFTP.exe"; IconFilename
 Name: "{autodesktop}\PuirkleFTP Server"; Filename: "{app}\PuirkleFTP-Server.exe"; IconFilename: "{app}\PuirkleFTP-Server.ico"; Tasks: desktopserver
 
 [Run]
+; Windows Firewall: let other computers reach the server (all-users installs run as admin;
+; for "only for me" installs the server window does it when the server first starts).
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""PuirkleFTP Server"" program=""{app}\PuirkleFTP-Server.exe"""; Flags: runhidden; Components: server; Check: IsAdminInstallMode; StatusMsg: "Opening Windows Firewall for PuirkleFTP Server..."
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""PuirkleFTP Server"" dir=in action=allow program=""{app}\PuirkleFTP-Server.exe"" profile=any enable=yes description=""Lets other computers connect to PuirkleFTP Server (FTP port and passive ports)."""; Flags: runhidden; Components: server; Check: IsAdminInstallMode; StatusMsg: "Opening Windows Firewall for PuirkleFTP Server..."
 Filename: "{app}\PuirkleFTP.exe"; Description: "Open PuirkleFTP"; Flags: nowait postinstall skipifsilent runasoriginaluser; Components: client
 Filename: "{app}\PuirkleFTP-Server.exe"; Description: "Open PuirkleFTP Server"; Flags: nowait postinstall skipifsilent runasoriginaluser unchecked; Components: server
 ; Used by the programs' own "Install and restart" update button.
@@ -163,7 +167,18 @@ end;
 
 { Remove the Windows service (if it runs from here) before the files go. Settings are kept. }
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Code: Integer;
 begin
-  if (CurUninstallStep = usUninstall) and (ServiceState() > 0) and ServiceUsesThisFolder() then
-    RunServer('--uninstall-service');
+  if CurUninstallStep = usUninstall then
+  begin
+    if (ServiceState() > 0) and ServiceUsesThisFolder() then
+      RunServer('--uninstall-service');
+    { Remove the firewall rule for this folder's server (needs admin; a per-user install
+      may have one too, made by the server window, which then simply stays unused). }
+    if IsAdmin then
+      Exec(ExpandConstant('{sys}\netsh.exe'),
+        ExpandConstant('advfirewall firewall delete rule name="PuirkleFTP Server" program="{app}\PuirkleFTP-Server.exe"'),
+        '', SW_HIDE, ewWaitUntilTerminated, Code);
+  end;
 end;

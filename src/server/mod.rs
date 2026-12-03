@@ -1,6 +1,7 @@
 //! PuirkleFTP Server: an FTP / FTPS server with a simple window.
 
 pub mod config;
+pub mod firewall;
 pub mod ftpd;
 pub mod ipfilter;
 pub mod limit;

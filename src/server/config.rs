@@ -217,6 +217,28 @@ pub struct ServerConfig {
     /// Server-wide download / upload limits in KB/s, shared by everyone (0 = unlimited).
     pub max_down_kbps: u64,
     pub max_up_kbps: u64,
+    /// Password needed to open the server window (salted hash; empty = no password).
+    pub window_salt: String,
+    pub window_hash: String,
+}
+
+impl ServerConfig {
+    pub fn has_window_password(&self) -> bool {
+        !self.window_hash.is_empty()
+    }
+
+    /// Set the window password; an empty one removes it.
+    pub fn set_window_password(&mut self, password: &str) {
+        let mut tmp = User::default();
+        tmp.set_password(password);
+        self.window_salt = tmp.salt;
+        self.window_hash = tmp.hash;
+    }
+
+    pub fn check_window_password(&self, password: &str) -> bool {
+        let tmp = User { salt: self.window_salt.clone(), hash: self.window_hash.clone(), ..Default::default() };
+        tmp.check_password(password)
+    }
 }
 
 impl Default for ServerConfig {
@@ -241,6 +263,8 @@ impl Default for ServerConfig {
             ban_minutes: 60,
             max_down_kbps: 0,
             max_up_kbps: 0,
+            window_salt: String::new(),
+            window_hash: String::new(),
         }
     }
 }
@@ -420,6 +444,20 @@ mod tests {
         assert!(u.check_password("s3cret"));
         assert!(!u.check_password("S3cret"));
         assert!(!u.check_password(""));
+    }
+
+    #[test]
+    fn window_password() {
+        let mut cfg = ServerConfig::default();
+        assert!(!cfg.has_window_password());
+        cfg.set_window_password("open sesame");
+        assert!(cfg.has_window_password());
+        assert!(cfg.check_window_password("open sesame"));
+        assert!(!cfg.check_window_password("open"));
+        let back: ServerConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(back.check_window_password("open sesame"));
+        cfg.set_window_password("");
+        assert!(!cfg.has_window_password());
     }
 
     #[test]

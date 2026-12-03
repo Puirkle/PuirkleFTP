@@ -95,14 +95,21 @@ are stored as plain text. A proxy password is stored the same way.
      After 5 wrong passwords within 10 minutes, an address is banned for 60 minutes; the numbers
      can be changed. Banned addresses are listed on the dashboard with an **Unban** button.
    - passive ports, public IP, connection limit, welcome message, and start on launch
+   - **Window password**: the server window asks for it when it opens, so other people using the
+     PC cannot change users or settings. The server keeps running while the window is locked.
+     If you forget it, run `PuirkleFTP-Server.exe --reset-window-password` as an administrator.
+   - **Windows Firewall**: when the server or the service starts and the firewall would block other
+     computers, the program adds a rule for itself (Windows asks for administrator rights once).
+     The rule covers every port the server uses, including the passive ports. You can also open or
+     remove it here. Installing for all users with `PuirkleFTP-Setup.exe` adds the rule straight away.
    - **Windows service**: *Install and start* runs the server in the background from boot, even
      when nobody is logged in. Windows asks for administrator rights. While the service runs, the
      window shows and changes the service's sessions, log and settings. Before installing, put
      `PuirkleFTP-Server.exe` somewhere it will stay, such as `C:\Program Files\PuirkleFTP`,
      because the service runs that exact file.
 
-Windows may ask whether to let the server through the firewall the first time it starts.
-To let people connect from the internet, forward the port and the passive port range on your router.
+To let people connect from the internet, also forward the port and the passive port range
+(50000–50100 by default) on your router, or open them in your cloud provider's firewall.
 
 Server settings are kept in `%ProgramData%\PuirkleFTP\server.json`, with `server.log` and
 `status.json` next to it. Settings from older versions in `%APPDATA%` are copied there once. User
@@ -119,8 +126,9 @@ PuirkleFTP-Server.exe --set-user alice s3cret D:\Shared
 PuirkleFTP-Server.exe --headless
 ```
 
-Other options: `--install-service`, `--uninstall-service`, `--start-service`, `--stop-service`
-(these need an administrator prompt) and `--help`.
+Other options: `--install-service`, `--uninstall-service`, `--start-service`, `--stop-service`,
+`--open-firewall`, `--close-firewall` (these need an administrator prompt),
+`--reset-window-password` and `--help`.
 
 ## Updates
 
@@ -224,5 +232,6 @@ Set `PUIRKLE_TEST_ACTIVE=1` to use active FTP, or `PUIRKLE_TEST_PROXY=socks5:hos
 | `src/server/limit.rs` | Server speed limits |
 | `src/server/runner.rs` | Headless / service loop: status file, log, live settings reload |
 | `src/server/service.rs` | Windows service install, start, stop |
+| `src/server/firewall.rs` | Windows Firewall rule for the server |
 | `installer/PuirkleFTP.iss` | Windows installer (Inno Setup) |
 | `vendor/suppaftp` | suppaftp 6.3 with a fix for active-mode FTP on Windows |
