@@ -437,6 +437,7 @@ impl PuirkleApp {
         app.local_go(start);
         app.log(LogKind::Info, "Welcome to PuirkleFTP! Type a server address above and press Connect.");
         app.load_queue();
+        crate::shortcut::ensure("PuirkleFTP", "PuirkleFTP - simple FTP, FTPS and SFTP client", false);
         if app.settings.check_updates {
             app.updater.check_now(&cc.egui_ctx, false);
         }
@@ -1530,6 +1531,19 @@ impl PuirkleApp {
                         }
                         if ui.checkbox(&mut self.settings.check_updates, "Check for updates at startup").changed() {
                             self.save_settings();
+                        }
+                        let mut on = crate::shortcut::is_present("PuirkleFTP");
+                        if ui.checkbox(&mut on, "Show in the Start menu and Windows Search").changed() {
+                            let r = if on {
+                                crate::shortcut::add("PuirkleFTP", "PuirkleFTP - simple FTP, FTPS and SFTP client", false)
+                            } else {
+                                crate::shortcut::remove("PuirkleFTP")
+                            };
+                            match r {
+                                Ok(()) if on => self.log(LogKind::Ok, "Added to the Start menu. Type \"PuirkleFTP\" in Windows Search to find it."),
+                                Ok(()) => self.log(LogKind::Ok, "Removed from the Start menu."),
+                                Err(e) => self.log(LogKind::Err, format!("Could not change the Start menu shortcut: {e}")),
+                            }
                         }
                         ui.separator();
                         if ui.button("About PuirkleFTP").clicked() {

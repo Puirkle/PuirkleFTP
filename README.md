@@ -13,7 +13,10 @@ Both programs update themselves from this repository's releases.
 
 Get `PuirkleFTP.exe` and `PuirkleFTP-Server.exe` from the
 [latest release](https://github.com/Puirkle/PuirkleFTP/releases/latest).
-Each is a single file and needs no installer.
+Each is a single file and needs no installer. Put it in a folder where it will stay (for example
+`C:\PuirkleFTP`) and double-click it. The first time it starts, it adds itself to the Start menu, so
+you can find it by typing "PuirkleFTP" in Windows Search. You can turn this off under *Help* (client)
+or *Settings* (server).
 
 ## The client
 
@@ -189,6 +192,7 @@ Set `PUIRKLE_TEST_ACTIVE=1` to use active FTP, or `PUIRKLE_TEST_PROXY=socks5:hos
 | `src/limit.rs` | Speed limits |
 | `src/update.rs` | Auto-update from GitHub releases (used by both programs) |
 | `src/theme.rs` | Colours and style (used by both programs) |
+| `src/shortcut.rs` | Start menu shortcut (used by both programs) |
 | `src/server_main.rs` | Server entry point and command line |
 | `src/server/ftpd.rs` | The FTP / FTPS server engine |
 | `src/server/config.rs` | Server settings, users, certificate |

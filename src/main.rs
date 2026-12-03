@@ -9,6 +9,7 @@ mod model;
 mod net;
 mod remote;
 mod sftp;
+mod shortcut;
 mod sites;
 mod theme;
 mod update;

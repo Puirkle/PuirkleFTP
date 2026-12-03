@@ -12,6 +12,9 @@ use super::ftpd::{self, LogEvent, LogKind, ServerHandle, SessionView};
 use super::human_size;
 use super::ipfilter::IpRule;
 use super::runner::{self, Status};
+
+/// Name of the Start menu shortcut.
+const START_MENU_NAME: &str = "PuirkleFTP Server";
 use super::service::{self, SvcState};
 use crate::theme::*;
 use crate::update::Updater;
@@ -255,6 +258,7 @@ impl ServerApp {
         if app.config.check_updates {
             app.updater.check_now(&cc.egui_ctx, false);
         }
+        crate::shortcut::ensure(START_MENU_NAME, "PuirkleFTP Server - share folders over FTP / FTPS", true);
         app
     }
 
@@ -1187,6 +1191,23 @@ impl ServerApp {
         );
         ui.add_space(14.0);
         self.service_section(ui);
+        ui.add_space(14.0);
+        let mut on = crate::shortcut::is_present(START_MENU_NAME);
+        if ui
+            .checkbox(&mut on, "Show PuirkleFTP Server in the Start menu and Windows Search")
+            .changed()
+        {
+            let r = if on {
+                crate::shortcut::add(START_MENU_NAME, "PuirkleFTP Server - share folders over FTP / FTPS", true)
+            } else {
+                crate::shortcut::remove(START_MENU_NAME)
+            };
+            match r {
+                Ok(()) if on => self.info(LogKind::Ok, "Added to the Start menu. Type \"PuirkleFTP\" in Windows Search to find it."),
+                Ok(()) => self.info(LogKind::Ok, "Removed from the Start menu."),
+                Err(e) => self.info(LogKind::Err, format!("Could not change the Start menu shortcut: {e}")),
+            }
+        }
     }
 
     fn service_section(&mut self, ui: &mut egui::Ui) {
