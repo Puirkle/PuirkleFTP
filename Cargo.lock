@@ -3644,7 +3644,7 @@ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
 name = "puirkle-ftp"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "dirs",

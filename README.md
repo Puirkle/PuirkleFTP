@@ -11,12 +11,18 @@ Both programs update themselves from this repository's releases.
 
 ## Download
 
-Get `PuirkleFTP.exe` and `PuirkleFTP-Server.exe` from the
-[latest release](https://github.com/Puirkle/PuirkleFTP/releases/latest).
-Each is a single file and needs no installer. Put it in a folder where it will stay (for example
-`C:\PuirkleFTP`) and double-click it. The first time it starts, it adds itself to the Start menu, so
-you can find it by typing "PuirkleFTP" in Windows Search. You can turn this off under *Help* (client)
-or *Settings* (server).
+From the [latest release](https://github.com/Puirkle/PuirkleFTP/releases/latest):
+
+- **`PuirkleFTP-Setup.exe`** (recommended): a normal Windows installer. It lets you pick the
+  client, the server or both, and install just for you (no admin) or for all users (Program Files).
+  It adds Start menu entries (so Windows Search finds them), optional desktop shortcuts and an
+  uninstaller in *Settings → Apps*. Uninstalling keeps your sites and server settings.
+- **`PuirkleFTP.exe`** and **`PuirkleFTP-Server.exe`** (portable): single files with no installer.
+  Put one in a folder where it will stay (for example `C:\PuirkleFTP`) and double-click it. The first
+  time it starts, it adds itself to the Start menu. You can turn this off under *Help* (client) or
+  *Settings* (server).
+
+Windows SmartScreen may warn about a new download: click *More info → Run anyway*.
 
 ## The client
 
@@ -114,8 +120,10 @@ Other options: `--install-service`, `--uninstall-service`, `--start-service`, `-
 ## Updates
 
 At startup, both programs check this repository's latest release (you can turn this off in Help /
-Settings). When a newer version exists, a bar offers **Update now**. The program downloads the new
-`.exe`, replaces itself and restarts.
+Settings). When a newer version exists, a bar offers **Update now**. A portable copy downloads the
+new `.exe`, replaces itself and restarts. An installed copy downloads the new `PuirkleFTP-Setup.exe`
+and runs it quietly; if the server runs as a Windows service from that folder, Setup stops it and
+starts it again.
 
 To publish a new version:
 
@@ -123,7 +131,8 @@ To publish a new version:
 2. Commit the change.
 3. Push a tag such as `v0.3.0`.
 
-The GitHub Actions workflow then builds both programs and attaches them to a release.
+The GitHub Actions workflow then builds both programs and the installer, and attaches them to a
+release.
 
 ## Build from source
 
@@ -133,7 +142,14 @@ Requires the Rust toolchain (https://rustup.rs). No other tools are needed: TLS 
 cargo build --release
 ```
 
-Both programs end up in `target\release\`.
+Both programs end up in `target\release\`. To build the installer as well, install
+[Inno Setup 6.3+](https://jrsoftware.org/isinfo.php) and run:
+
+```powershell
+& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DAppVersion=0.4.0 installer\PuirkleFTP.iss
+```
+
+The result is `target\installer\PuirkleFTP-Setup.exe`.
 
 ## Tests
 
@@ -202,4 +218,5 @@ Set `PUIRKLE_TEST_ACTIVE=1` to use active FTP, or `PUIRKLE_TEST_PROXY=socks5:hos
 | `src/server/limit.rs` | Server speed limits |
 | `src/server/runner.rs` | Headless / service loop: status file, log, live settings reload |
 | `src/server/service.rs` | Windows service install, start, stop |
+| `installer/PuirkleFTP.iss` | Windows installer (Inno Setup) |
 | `vendor/suppaftp` | suppaftp 6.3 with a fix for active-mode FTP on Windows |
