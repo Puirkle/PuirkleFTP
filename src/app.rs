@@ -1533,7 +1533,9 @@ impl PuirkleApp {
                             self.save_settings();
                         }
                         let mut on = crate::shortcut::is_present("PuirkleFTP");
-                        if ui.checkbox(&mut on, "Show in the Start menu and Windows Search").changed() {
+                        if !crate::update::installed()
+                            && ui.checkbox(&mut on, "Show in the Start menu and Windows Search").changed()
+                        {
                             let r = if on {
                                 crate::shortcut::add("PuirkleFTP", "PuirkleFTP - simple FTP, FTPS and SFTP client", false)
                             } else {

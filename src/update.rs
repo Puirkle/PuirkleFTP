@@ -3,7 +3,8 @@
 //! On start (and from Help → Check for updates) we ask GitHub for the latest
 //! release. If it is newer than this build, a banner offers to install it:
 //! the new .exe is downloaded next to the running one, swapped in, and the
-//! program restarts.
+//! program restarts. Copies installed with PuirkleFTP-Setup.exe update by
+//! downloading and running the new Setup instead (it may need admin rights).
 #![allow(dead_code)]
 
 use eframe::egui::{self, Color32, RichText};
@@ -64,6 +65,21 @@ fn parse_version(v: &str) -> Vec<u64> {
         .collect()
 }
 
+/// Asset with the installer, used by installed copies.
+pub const SETUP_ASSET: &str = "PuirkleFTP-Setup.exe";
+
+/// True when this copy was installed with PuirkleFTP-Setup.exe (its uninstaller sits next to it).
+pub fn installed() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|d| d.join("unins000.exe").exists()))
+        .unwrap_or(false)
+}
+
+fn is_setup(p: &std::path::Path) -> bool {
+    p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("PuirkleFTP-Setup"))
+}
+
 pub fn is_newer(candidate: &str, current: &str) -> bool {
     parse_version(candidate) > parse_version(current)
 }
@@ -103,11 +119,7 @@ fn check(asset: &str) -> Result<Option<Release>, String> {
     }))
 }
 
-fn install(rel: &Release, tx: &Sender<Msg>, ctx: &egui::Context) -> Result<PathBuf, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let new = exe.with_extension("exe.new");
-    let old = exe.with_extension("exe.old");
-
+fn download(rel: &Release, tx: &Sender<Msg>, ctx: &egui::Context) -> Result<Vec<u8>, String> {
     let resp = agent().get(&rel.url).call().map_err(|e| format!("Download failed: {e}"))?;
     let total = resp
         .header("Content-Length")
@@ -128,6 +140,20 @@ fn install(rel: &Release, tx: &Sender<Msg>, ctx: &egui::Context) -> Result<PathB
     if data.len() < 100_000 || &data[..2] != b"MZ" {
         return Err("The downloaded file is not a valid program.".into());
     }
+    Ok(data)
+}
+
+fn install(rel: &Release, tx: &Sender<Msg>, ctx: &egui::Context) -> Result<PathBuf, String> {
+    let data = download(rel, tx, ctx)?;
+    if installed() {
+        // Installed copy: keep the Setup in the temp folder and run it on restart.
+        let setup = std::env::temp_dir().join(format!("PuirkleFTP-Setup-{}.exe", rel.version));
+        std::fs::write(&setup, &data).map_err(|e| format!("Cannot save the update: {e}"))?;
+        return Ok(setup);
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let new = exe.with_extension("exe.new");
+    let old = exe.with_extension("exe.old");
     std::fs::write(&new, &data).map_err(|e| format!("Cannot save the update: {e}"))?;
     // Windows lets us rename a running exe, but not overwrite it.
     let _ = std::fs::remove_file(&old);
@@ -172,7 +198,8 @@ impl Updater {
         }
         self.dismissed = false;
         self.state = State::Checking;
-        let (tx, ctx, asset) = (self.tx.clone(), ctx.clone(), self.asset);
+        let asset = if installed() { SETUP_ASSET } else { self.asset };
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
         thread::spawn(move || {
             let _ = tx.send(Msg::Checked(check(asset)));
             ctx.request_repaint();
@@ -203,7 +230,16 @@ impl Updater {
     }
 
     fn restart(path: &PathBuf, ctx: &egui::Context) {
-        if std::process::Command::new(path).spawn().is_ok() {
+        let mut cmd = std::process::Command::new(path);
+        if is_setup(path) {
+            // Update quietly, then start this program again.
+            let me = std::env::current_exe()
+                .ok()
+                .and_then(|e| e.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .unwrap_or_default();
+            cmd.args(["/SILENT", "/SP-", "/NOCANCEL", "/SUPPRESSMSGBOXES"]).arg(format!("/LAUNCH={me}"));
+        }
+        if cmd.spawn().is_ok() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
@@ -293,8 +329,13 @@ impl Updater {
                 ui.add(egui::ProgressBar::new(f).desired_width(220.0).fill(ACCENT).show_percentage());
             }
             State::Ready(p) => {
-                ui.label(RichText::new("✔ Update installed.").color(OK).strong());
-                if ui.add(accent_button("Restart now")).clicked() {
+                let (text, button) = if is_setup(&p) {
+                    ("✔ Update downloaded.", "Install and restart")
+                } else {
+                    ("✔ Update installed.", "Restart now")
+                };
+                ui.label(RichText::new(text).color(OK).strong());
+                if ui.add(accent_button(button)).clicked() {
                     Self::restart(&p, ctx);
                 }
                 if ui.button("Later").on_hover_text("The new version starts next time").clicked() {

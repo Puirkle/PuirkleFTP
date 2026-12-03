@@ -29,7 +29,8 @@ pub fn is_present(name: &str) -> bool {
 pub fn ensure(name: &str, description: &str, server: bool) {
     let Ok(exe) = std::env::current_exe() else { return };
     let exe_s = exe.display().to_string();
-    if exe_s.to_lowercase().contains("\\target\\") {
+    // Development builds, and installed copies (Setup made their shortcuts), are left alone.
+    if exe_s.to_lowercase().contains("\\target\\") || crate::update::installed() {
         return;
     }
     let Some(m) = marker(name) else { return };
@@ -135,6 +136,15 @@ fn ico_bytes(icon: &eframe::egui::IconData) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    /// Writes the installer's icons: `cargo test write_installer_icons -- --ignored`.
+    #[test]
+    #[ignore]
+    fn write_installer_icons() {
+        for (server, name) in [(false, "PuirkleFTP.ico"), (true, "PuirkleFTP-Server.ico")] {
+            std::fs::write(format!("installer/{name}"), super::ico_bytes(&crate::theme::app_icon(server))).unwrap();
+        }
+    }
+
     #[test]
     fn ico_layout() {
         let icon = crate::theme::app_icon(false);

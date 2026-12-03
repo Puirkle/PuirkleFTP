@@ -1193,9 +1193,10 @@ impl ServerApp {
         self.service_section(ui);
         ui.add_space(14.0);
         let mut on = crate::shortcut::is_present(START_MENU_NAME);
-        if ui
-            .checkbox(&mut on, "Show PuirkleFTP Server in the Start menu and Windows Search")
-            .changed()
+        if !crate::update::installed()
+            && ui
+                .checkbox(&mut on, "Show PuirkleFTP Server in the Start menu and Windows Search")
+                .changed()
         {
             let r = if on {
                 crate::shortcut::add(START_MENU_NAME, "PuirkleFTP Server - share folders over FTP / FTPS", true)
