@@ -81,6 +81,26 @@ pub fn show_error(title: &str, text: &str) {
     .join();
 }
 
+#[cfg(all(test, windows))]
+mod tests {
+    /// What a PC without a graphics card uses: Direct3D 12 drawn in software (WARP).
+    /// Also runs in CI, whose Windows Server machines have no GPU.
+    #[test]
+    fn direct3d_software_renderer_works() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::DX12,
+            ..Default::default()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            force_fallback_adapter: true,
+            ..Default::default()
+        }))
+        .expect("no Direct3D 12 software adapter");
+        assert_eq!(adapter.get_info().device_type, wgpu::DeviceType::Cpu);
+        pollster::block_on(adapter.request_device(&Default::default(), None)).expect("no device");
+    }
+}
+
 #[cfg(not(windows))]
 pub fn show_error(title: &str, text: &str) {
     eprintln!("{title}: {text}");
