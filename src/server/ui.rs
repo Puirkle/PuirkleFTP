@@ -15,6 +15,7 @@ use super::runner::{self, Status};
 
 /// Name of the Start menu shortcut.
 const START_MENU_NAME: &str = "PuirkleFTP Server";
+use super::acme;
 use super::firewall::{self, FwState};
 use super::service::{self, SvcState};
 use crate::theme::*;
@@ -79,6 +80,9 @@ pub struct ServerApp {
     /// Settings tab: new window password, typed twice.
     pw_new: String,
     pw_confirm: String,
+    /// The Let's Encrypt certificate on disk, and a fetch started from this window.
+    acme_info: Option<acme::CertInfo>,
+    acme_job: Option<Receiver<Result<String, String>>>,
 }
 
 fn lan_ip() -> Option<IpAddr> {
@@ -277,6 +281,8 @@ impl ServerApp {
             unlock_after: Instant::now(),
             pw_new: String::new(),
             pw_confirm: String::new(),
+            acme_info: acme::cert_info(),
+            acme_job: None,
         };
         app.locked = app.config.has_window_password();
         app.check_firewall(&cc.egui_ctx);
@@ -344,6 +350,52 @@ impl ServerApp {
             }
             Err(e) => self.info(LogKind::Err, format!("Could not save settings: {e}")),
         }
+    }
+
+    // ----- Let's Encrypt ---------------------------------------------------
+
+    /// Fetch the certificate now. While the service runs, it does this itself (it watches the
+    /// settings), so the window only fetches when the service is not running.
+    fn fetch_certificate(&mut self, ctx: &egui::Context) {
+        if self.service_active() {
+            self.info(LogKind::Info, "The Windows service gets the certificate itself within a few seconds; watch this log.");
+            return;
+        }
+        let (tx, rx) = channel();
+        let (cfg, log_tx, ctx2) = (self.config.clone(), self.log_tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let progress = |m: String| {
+                let _ = log_tx.send(log_event(LogKind::Info, m));
+                ctx2.request_repaint();
+            };
+            let r = acme::obtain(&cfg, &progress);
+            let _ = tx.send(r);
+            ctx2.request_repaint();
+        });
+        self.acme_job = Some(rx);
+    }
+
+    fn poll_acme(&mut self, ctx: &egui::Context) {
+        let Some(r) = self.acme_job.as_ref().and_then(|rx| rx.try_recv().ok()) else {
+            if self.acme_job.is_some() || acme::busy() {
+                ctx.request_repaint_after(Duration::from_millis(500));
+            }
+            return;
+        };
+        self.acme_job = None;
+        match r {
+            Ok(m) => {
+                self.info(LogKind::Ok, m);
+                if self.server.is_some() {
+                    if let Err(e) = config::reload_certificate(&self.config) {
+                        self.info(LogKind::Err, format!("Could not load the new certificate: {e}"));
+                    }
+                }
+            }
+            Err(e) => self.info(LogKind::Err, e),
+        }
+        self.acme_info = acme::cert_info();
+        self.fingerprint = config::certificate_fingerprint(&self.config);
     }
 
     // ----- Window password -------------------------------------------------
@@ -650,7 +702,8 @@ impl ServerApp {
                         self.tab = t;
                         if t == Tab::Settings {
                             self.draft = self.config.clone();
-                            self.fingerprint = config::certificate_fingerprint();
+                            self.fingerprint = config::certificate_fingerprint(&self.config);
+                            self.acme_info = acme::cert_info();
                         }
                     }
                 }
@@ -1236,6 +1289,8 @@ impl ServerApp {
     // ----- settings --------------------------------------------------------
 
     fn settings(&mut self, ui: &mut egui::Ui) {
+        let mut fetch_now = false;
+        self.poll_acme(ui.ctx());
         let d = &mut self.draft;
         egui::Grid::new("settings").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
             ui.label("Port");
@@ -1265,18 +1320,93 @@ impl ServerApp {
 
             ui.label("Certificate");
             ui.vertical(|ui| {
-                ui.label(RichText::new("Self-signed, made automatically. In PuirkleFTP choose \"FTPS (allow self-signed)\".").small().color(MUTED));
+                let le = acme::usable(&self.config);
+                if le {
+                    ui.label(
+                        RichText::new("Let's Encrypt (trusted). In PuirkleFTP choose \"FTPS\" and connect with the domain name.")
+                            .small()
+                            .color(OK),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new("Self-signed, made automatically. In PuirkleFTP choose \"FTPS (allow self-signed)\".")
+                            .small()
+                            .color(MUTED),
+                    );
+                }
                 if let Some(fp) = &self.fingerprint {
                     ui.label(RichText::new(format!("SHA-256: {fp}")).small().monospace());
                 }
-                if ui.button("Make a new certificate").clicked() {
+                if !le && ui.button("Make a new self-signed certificate").clicked() {
                     match config::regenerate_certificate() {
                         Ok(()) => {
-                            self.fingerprint = config::certificate_fingerprint();
+                            self.fingerprint = config::certificate_fingerprint(&self.config);
                             self.log.push(log_event(LogKind::Ok, "New certificate created (used after the server restarts)"));
                         }
                         Err(e) => self.error = Some(e),
                     }
+                }
+            });
+            ui.end_row();
+
+            ui.label("Let's Encrypt");
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new(
+                        "A free certificate that every FTP program trusts, so nobody has to accept a warning. \
+                         Needs a domain name that points to this server, with port 80 reaching this PC \
+                         (Let's Encrypt checks the domain there). It is renewed automatically.",
+                    )
+                    .small()
+                    .color(MUTED),
+                );
+                ui.horizontal(|ui| {
+                    ui.label("Domain");
+                    ui.add(egui::TextEdit::singleline(&mut d.acme_domain).hint_text("ftp.example.com").desired_width(220.0));
+                });
+                if !d.acme_domain.trim().is_empty() {
+                    if let Some(p) = acme::domain_problem(&d.acme_domain) {
+                        ui.label(RichText::new(p).small().color(WARN));
+                    }
+                }
+                ui.horizontal(|ui| {
+                    ui.label("E-mail");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut d.acme_email)
+                            .hint_text("optional, for expiry warnings")
+                            .desired_width(220.0),
+                    );
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut d.acme_agreed, "I agree to the");
+                    ui.hyperlink_to("Let's Encrypt Subscriber Agreement", acme::SUBSCRIBER_AGREEMENT);
+                });
+                if let Some(i) = &self.acme_info {
+                    let left = i.days_left();
+                    let text = format!(
+                        "Certificate for {} from {}: {}",
+                        i.names.join(", "),
+                        if i.issuer.is_empty() { "Let's Encrypt" } else { &i.issuer },
+                        if left >= 0 { format!("{left} days left") } else { "expired".into() }
+                    );
+                    ui.label(RichText::new(text).small().color(if left > 7 { OK } else { WARN }));
+                }
+                let saved = self.config.acme_domain == d.acme_domain
+                    && self.config.acme_agreed == d.acme_agreed
+                    && self.config.acme_email == d.acme_email;
+                let busy = self.acme_job.is_some() || acme::busy();
+                ui.horizontal(|ui| {
+                    let ready = saved && d.acme_agreed && acme::domain_problem(&d.acme_domain).is_none() && !busy;
+                    if ui.add_enabled(ready, egui::Button::new("Get certificate now")).clicked() {
+                        fetch_now = true;
+                    }
+                    if busy {
+                        ui.spinner();
+                        ui.label(RichText::new("Working… see the log below").small().color(MUTED));
+                    }
+                });
+                if !saved {
+                    ui.label(RichText::new("Save the settings first.").small().color(MUTED));
                 }
             });
             ui.end_row();
@@ -1398,6 +1528,9 @@ impl ServerApp {
                 .small()
                 .color(MUTED),
         );
+        if fetch_now {
+            self.fetch_certificate(ui.ctx());
+        }
         ui.add_space(14.0);
         self.window_password_section(ui);
         ui.add_space(14.0);

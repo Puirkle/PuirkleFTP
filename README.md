@@ -90,6 +90,16 @@ are stored as plain text. A proxy password is stored the same way.
    - the port (default 21), and whether only this PC or the whole network can connect
    - encryption: plain FTP, FTP and FTPS, or FTPS only. A self-signed certificate is made
      automatically; in PuirkleFTP, pick *FTPS (allow self-signed)*.
+   - **Let's Encrypt**: a free certificate that every FTP program trusts. Enter the server's domain
+     name (for example `ftp.example.com`), optionally an e-mail address, tick that you agree to the
+     Let's Encrypt Subscriber Agreement and save. The running server (or the Windows service) then gets
+     the certificate within seconds and renews it by itself when a third of its lifetime is left; the
+     new one is used without a restart. Let's Encrypt checks the domain over HTTP, so the domain must
+     point to this server and **port 80** must reach this PC while a certificate is fetched (forward
+     it on the router; Windows Firewall is handled by the program's own rule). Port 80 must not be used
+     by another program such as IIS at that moment. Clients then connect with plain *FTPS* to the
+     domain name. The certificate is kept in `letsencrypt-cert.pem` / `letsencrypt-key.pem` in the
+     settings folder.
    - **speed limits** for the whole server (users and groups can have their own too)
    - **IP blocking**: addresses or ranges (such as `192.168.1.0/24`) to block, or to allow only.
      After 5 wrong passwords within 10 minutes, an address is banned for 60 minutes; the numbers
@@ -233,5 +243,6 @@ Set `PUIRKLE_TEST_ACTIVE=1` to use active FTP, or `PUIRKLE_TEST_PROXY=socks5:hos
 | `src/server/runner.rs` | Headless / service loop: status file, log, live settings reload |
 | `src/server/service.rs` | Windows service install, start, stop |
 | `src/server/firewall.rs` | Windows Firewall rule for the server |
+| `src/server/acme.rs` | Let's Encrypt certificates (ACME, HTTP-01) and automatic renewal |
 | `installer/PuirkleFTP.iss` | Windows installer (Inno Setup) |
 | `vendor/suppaftp` | suppaftp 6.3 with a fix for active-mode FTP on Windows |

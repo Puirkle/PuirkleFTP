@@ -220,6 +220,14 @@ pub struct ServerConfig {
     /// Password needed to open the server window (salted hash; empty = no password).
     pub window_salt: String,
     pub window_hash: String,
+    /// Let's Encrypt: the server's domain name (empty = use the self-signed certificate).
+    pub acme_domain: String,
+    /// Contact address for Let's Encrypt (expiry warnings). Optional.
+    pub acme_email: String,
+    /// The administrator agreed to the Let's Encrypt Subscriber Agreement.
+    pub acme_agreed: bool,
+    /// ACME directory URL; empty = Let's Encrypt. (For testing against other ACME servers.)
+    pub acme_directory: String,
 }
 
 impl ServerConfig {
@@ -265,6 +273,10 @@ impl Default for ServerConfig {
             max_up_kbps: 0,
             window_salt: String::new(),
             window_hash: String::new(),
+            acme_domain: String::new(),
+            acme_email: String::new(),
+            acme_agreed: false,
+            acme_directory: String::new(),
         }
     }
 }
@@ -395,41 +407,91 @@ pub fn regenerate_certificate() -> Result<(), String> {
     Ok(())
 }
 
-fn load_pem() -> Result<(Vec<rustls::pki_types::CertificateDer<'static>>, rustls::pki_types::PrivateKeyDer<'static>), String> {
+type Pem = (Vec<rustls::pki_types::CertificateDer<'static>>, rustls::pki_types::PrivateKeyDer<'static>);
+
+fn load_pem_files(c: &std::path::Path, k: &std::path::Path) -> Result<Pem, String> {
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(c)
+        .map_err(|e| format!("Cannot read certificate: {e}"))?
+        .collect::<Result<_, _>>()
+        .map_err(|e| format!("Bad certificate: {e}"))?;
+    let key = PrivateKeyDer::from_pem_file(k).map_err(|e| format!("Cannot read private key: {e}"))?;
+    Ok((certs, key))
+}
+
+/// The certificate in use: Let's Encrypt's when a domain is set and its certificate covers it,
+/// otherwise the self-signed one (made on first use).
+fn load_pem(cfg: &ServerConfig) -> Result<Pem, String> {
+    if super::acme::usable(cfg) {
+        let (c, k) = super::acme::cert_paths();
+        if let Ok(p) = load_pem_files(&c, &k) {
+            return Ok(p);
+        }
+    }
     let (c, k) = cert_paths();
     if !c.exists() || !k.exists() {
         regenerate_certificate()?;
     }
-    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(&c)
-        .map_err(|e| format!("Cannot read certificate: {e}"))?
-        .collect::<Result<_, _>>()
-        .map_err(|e| format!("Bad certificate: {e}"))?;
-    let key = PrivateKeyDer::from_pem_file(&k).map_err(|e| format!("Cannot read private key: {e}"))?;
-    Ok((certs, key))
+    load_pem_files(&c, &k)
 }
 
 /// SHA-256 fingerprint of the certificate, as shown to users who want to verify it.
-pub fn certificate_fingerprint() -> Option<String> {
-    let (certs, _) = load_pem().ok()?;
+pub fn certificate_fingerprint(cfg: &ServerConfig) -> Option<String> {
+    let (certs, _) = load_pem(cfg).ok()?;
     let d = Sha256::digest(certs.first()?.as_ref());
     Some(d.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":"))
 }
 
-pub fn tls_config() -> Result<Arc<rustls::ServerConfig>, String> {
-    let (certs, key) = load_pem()?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
+/// Hands out the current certificate, which can be swapped while the server runs
+/// (a renewed Let's Encrypt certificate is used without restarting).
+#[derive(Debug)]
+struct CertSlot(std::sync::RwLock<Arc<rustls::sign::CertifiedKey>>);
+
+impl rustls::server::ResolvesServerCert for CertSlot {
+    fn resolve(&self, _hello: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        self.0.read().ok().map(|k| k.clone())
+    }
+}
+
+static CERT_SLOT: std::sync::OnceLock<Arc<CertSlot>> = std::sync::OnceLock::new();
+
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+fn certified_key(cfg: &ServerConfig) -> Result<Arc<rustls::sign::CertifiedKey>, String> {
+    let (certs, key) = load_pem(cfg)?;
+    let signer = provider().key_provider.load_private_key(key).map_err(|e| format!("Bad private key: {e}"))?;
+    Ok(Arc::new(rustls::sign::CertifiedKey::new(certs, signer)))
+}
+
+/// Load the certificate again (after Let's Encrypt renewed it, or the domain changed).
+pub fn reload_certificate(cfg: &ServerConfig) -> Result<(), String> {
+    let key = certified_key(cfg)?;
+    if let Some(slot) = CERT_SLOT.get() {
+        if let Ok(mut k) = slot.0.write() {
+            *k = key;
+        }
+    }
+    Ok(())
+}
+
+pub fn tls_config(cfg: &ServerConfig) -> Result<Arc<rustls::ServerConfig>, String> {
+    let key = certified_key(cfg)?;
+    let slot = CERT_SLOT.get_or_init(|| Arc::new(CertSlot(std::sync::RwLock::new(key.clone())))).clone();
+    if let Ok(mut k) = slot.0.write() {
+        *k = key;
+    }
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()
         .map_err(|e| e.to_string())?
         .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| format!("Bad certificate: {e}"))?;
+        .with_cert_resolver(slot);
     // No TLS 1.3 session tickets: an uploading client never reads them, and closing a
     // socket with unread data makes Windows reset the connection, losing the upload's end.
-    cfg.send_tls13_tickets = 0;
-    Ok(Arc::new(cfg))
+    tls.send_tls13_tickets = 0;
+    Ok(Arc::new(tls))
 }
 
 #[cfg(test)]

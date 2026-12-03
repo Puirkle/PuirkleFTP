@@ -1,6 +1,6 @@
 [package]
 name = "puirkle-ftp"
-version = "0.4.3"
+version = "0.5.0"
 edition = "2021"
 description = "PuirkleFTP - a simple, friendly FTP / FTPS / SFTP client and FTP server"
 
@@ -33,6 +33,9 @@ rfd = "0.15"
 # Server side
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rcgen = "0.13"
+# Let's Encrypt (ACME) certificates for the server
+instant-acme = { version = "0.8", default-features = false, features = ["ring", "hyper-rustls"] }
+x509-parser = "0.18"
 sha2 = "0.10"
 getrandom = "0.2"
 # Auto-update

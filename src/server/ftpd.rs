@@ -147,6 +147,10 @@ impl ServerHandle {
 
     /// Apply changed users, groups, limits and IP rules to the running server.
     pub fn update_config(&self, cfg: ServerConfig) {
+        if self.shared.tls.is_some() {
+            // The Let's Encrypt domain may have been set or cleared.
+            let _ = super::config::reload_certificate(&cfg);
+        }
         if let Ok(mut c) = self.shared.config.write() {
             *c = cfg;
         }
@@ -205,7 +209,7 @@ pub fn start_with_bans(
 ) -> Result<ServerHandle, String> {
     let tls = match cfg.tls {
         TlsMode::Off => None,
-        _ => Some(super::config::tls_config()?),
+        _ => Some(super::config::tls_config(&cfg)?),
     };
     let ip: IpAddr = cfg
         .listen_ip
@@ -243,6 +247,22 @@ pub fn start_with_bans(
         bytes_up: AtomicU64::new(0),
         total_sessions: AtomicU64::new(0),
     });
+
+    if shared.tls.is_some() {
+        // Let's Encrypt: fetch and renew the certificate while the server runs.
+        let (a, b, c, d) = (shared.clone(), shared.clone(), shared.clone(), Arc::downgrade(&shared));
+        super::acme::spawn_renewer(
+            move || a.config.read().map(|c| c.clone()).unwrap_or_default(),
+            move |kind, text| b.log(0, "", kind, text),
+            move |cfg| {
+                if let Err(e) = super::config::reload_certificate(cfg) {
+                    c.log(0, "", LogKind::Err, format!("Could not load the new certificate: {e}"));
+                }
+            },
+            // Stop with the server (also when only this thread still holds it).
+            move || d.upgrade().map_or(true, |s| s.stop.load(Ordering::SeqCst)),
+        );
+    }
 
     let mut threads = Vec::new();
     for l in listeners {
