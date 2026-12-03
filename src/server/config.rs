@@ -84,6 +84,8 @@ pub struct User {
     /// Download / upload limits in KB/s; 0 means "use the group's limit".
     pub max_down_kbps: u64,
     pub max_up_kbps: u64,
+    /// Most this user may store in the folders they can upload to, in MB; 0 = use the group's (or none).
+    pub quota_mb: u64,
     /// Old (single folder) format, only read to migrate it into `mounts`.
     #[serde(skip_serializing)]
     pub home: String,
@@ -106,6 +108,7 @@ impl Default for User {
             group: String::new(),
             max_down_kbps: 0,
             max_up_kbps: 0,
+            quota_mb: 0,
             home: String::new(),
             can_read: true,
             can_write: true,
@@ -123,6 +126,8 @@ pub struct Group {
     /// Download / upload limits in KB/s; 0 means unlimited.
     pub max_down_kbps: u64,
     pub max_up_kbps: u64,
+    /// Disk quota for each member, in MB; 0 = none.
+    pub quota_mb: u64,
 }
 
 const HASH_ROUNDS: u32 = 20_000;
@@ -231,9 +236,99 @@ pub struct ServerConfig {
     /// Window look and language.
     pub light_theme: bool,
     pub language: crate::i18n::Lang,
+    /// Upload rules: file names that may not be uploaded, e.g. "*.exe; *.bat".
+    pub upload_block: String,
+    /// If not empty, only these names may be uploaded, e.g. "*.jpg; *.png; *.pdf".
+    pub upload_only: String,
+    /// Largest file that may be uploaded, in MB (0 = any size).
+    pub max_upload_mb: u64,
+    /// Keep a list of uploads, downloads and deletes in history.jsonl.
+    pub keep_history: bool,
+    pub alerts: Alerts,
+}
+
+/// Where to send notifications, and for what.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct Alerts {
+    /// Discord channel webhook URL.
+    pub discord_webhook: String,
+    /// Telegram bot token and chat id.
+    pub telegram_token: String,
+    pub telegram_chat: String,
+    /// Any URL that accepts a JSON POST {"text": "..."} (Slack, Teams, Google Chat, ntfy…).
+    pub webhook: String,
+    pub on_ban: bool,
+    pub on_login: bool,
+    pub on_upload: bool,
+    pub on_refused: bool,
+    pub on_problem: bool,
+}
+
+impl Default for Alerts {
+    fn default() -> Self {
+        Self {
+            discord_webhook: String::new(),
+            telegram_token: String::new(),
+            telegram_chat: String::new(),
+            webhook: String::new(),
+            on_ban: true,
+            on_login: false,
+            on_upload: false,
+            on_refused: true,
+            on_problem: true,
+        }
+    }
+}
+
+impl Alerts {
+    pub fn any_target(&self) -> bool {
+        !self.discord_webhook.trim().is_empty()
+            || (!self.telegram_token.trim().is_empty() && !self.telegram_chat.trim().is_empty())
+            || !self.webhook.trim().is_empty()
+    }
+}
+
+/// Case-insensitive match with `*` and `?`.
+pub fn glob_match(pattern: &str, name: &str) -> bool {
+    fn go(p: &[char], n: &[char]) -> bool {
+        match (p.first(), n.first()) {
+            (None, None) => true,
+            (Some('*'), _) => go(&p[1..], n) || (!n.is_empty() && go(p, &n[1..])),
+            (Some('?'), Some(_)) => go(&p[1..], &n[1..]),
+            (Some(a), Some(b)) => a == b && go(&p[1..], &n[1..]),
+            _ => false,
+        }
+    }
+    let p: Vec<char> = pattern.trim().to_lowercase().chars().collect();
+    let n: Vec<char> = name.to_lowercase().chars().collect();
+    go(&p, &n)
+}
+
+/// Split "*.exe; *.bat, *.cmd" into patterns.
+pub fn patterns(list: &str) -> Vec<String> {
+    list.split([';', ',', ' ', '\n']).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()
 }
 
 impl ServerConfig {
+    /// Why a file with this name may not be uploaded, if it may not.
+    pub fn upload_refused(&self, name: &str) -> Option<String> {
+        if let Some(p) = patterns(&self.upload_block).into_iter().find(|p| glob_match(p, name)) {
+            return Some(format!("Files like {p} may not be uploaded to this server."));
+        }
+        let only = patterns(&self.upload_only);
+        if !only.is_empty() && !only.iter().any(|p| glob_match(p, name)) {
+            return Some(format!("Only these files may be uploaded: {}", only.join(" ")));
+        }
+        None
+    }
+
+    /// A user's disk quota in bytes (0 = none). The user's own wins over the group's.
+    pub fn user_quota(&self, user: &User) -> u64 {
+        let mb = if user.quota_mb > 0 { user.quota_mb } else { self.find_group(&user.group).map_or(0, |g| g.quota_mb) };
+        mb * 1024 * 1024
+    }
+
     pub fn has_window_password(&self) -> bool {
         !self.window_hash.is_empty()
     }
@@ -282,6 +377,11 @@ impl Default for ServerConfig {
             acme_directory: String::new(),
             light_theme: false,
             language: crate::i18n::Lang::default(),
+            upload_block: String::new(),
+            upload_only: String::new(),
+            max_upload_mb: 0,
+            keep_history: true,
+            alerts: Alerts::default(),
         }
     }
 }
@@ -560,6 +660,7 @@ mod tests {
             ],
             max_down_kbps: 100,
             max_up_kbps: 50,
+            quota_mb: 0,
         });
         let u = User {
             name: "a".into(),
@@ -573,5 +674,27 @@ mod tests {
         assert_eq!((m[0].virtual_path.as_str(), m[0].real_path.as_str()), ("/shared", "U1"));
         assert_eq!((m[1].virtual_path.as_str(), m[1].real_path.as_str()), ("/", "G0"));
         assert_eq!(cfg.user_limits(&u), (10 * 1024, 50 * 1024));
+    }
+
+    #[test]
+    fn upload_rules_and_quota() {
+        assert!(glob_match("*.exe", "Setup.EXE"));
+        assert!(glob_match("report-??.pdf", "report-07.pdf"));
+        assert!(!glob_match("*.exe", "notes.exe.txt"));
+        let mut cfg = ServerConfig { upload_block: "*.exe; *.bat".into(), ..Default::default() };
+        assert!(cfg.upload_refused("virus.exe").is_some());
+        assert!(cfg.upload_refused("photo.jpg").is_none());
+        cfg.upload_only = "*.jpg, *.png".into();
+        assert!(cfg.upload_refused("photo.JPG").is_none());
+        assert!(cfg.upload_refused("doc.pdf").is_some());
+
+        cfg.groups.push(Group { name: "staff".into(), quota_mb: 100, ..Default::default() });
+        let mut u = User { group: "staff".into(), ..Default::default() };
+        assert_eq!(cfg.user_quota(&u), 100 << 20);
+        u.quota_mb = 5;
+        assert_eq!(cfg.user_quota(&u), 5 << 20);
+        u.group.clear();
+        u.quota_mb = 0;
+        assert_eq!(cfg.user_quota(&u), 0);
     }
 }

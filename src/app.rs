@@ -329,6 +329,15 @@ impl Tab {
 }
 
 /// Same server, as far as reconnecting is concerned.
+/// Short scheme shown in the quick connect history.
+fn scheme(p: Protocol) -> &'static str {
+    match p {
+        Protocol::Sftp => "sftp",
+        Protocol::Ftp => "ftp",
+        _ => "ftps",
+    }
+}
+
 fn same_server(a: &Site, b: &Site) -> bool {
     a.host.eq_ignore_ascii_case(&b.host) && a.port == b.port && a.user == b.user && a.protocol == b.protocol
 }
@@ -673,6 +682,22 @@ impl PuirkleApp {
         site.remote_dir.clear();
         site.local_dir.clear();
         self.connect_with(site);
+        if let Some(s) = self.t.active_site.clone() {
+            self.remember_recent(s);
+        }
+    }
+
+    /// Put a quick-connect server at the top of the history (at most 10).
+    fn remember_recent(&mut self, mut site: Site) {
+        if site.host.trim().is_empty() {
+            return;
+        }
+        site.name.clear();
+        site.save_password = true;
+        self.settings.recent.retain(|s| !same_server(s, &site));
+        self.settings.recent.insert(0, site);
+        self.settings.recent.truncate(10);
+        sites::save_settings(&self.settings);
     }
 
     fn disconnect(&mut self) {
@@ -1655,6 +1680,35 @@ impl PuirkleApp {
                                 self.disconnect();
                             }
                         }
+                    }
+                    let mut pick: Option<Site> = None;
+                    let mut clear = false;
+                    ui.menu_button("▼", |ui| {
+                        if self.settings.recent.is_empty() {
+                            ui.label(RichText::new(tr("No recent servers yet")).color(muted()));
+                        }
+                        for s in &self.settings.recent {
+                            let text = format!("{}://{}{}:{}", scheme(s.protocol), if s.user.is_empty() { String::new() } else { format!("{}@", s.user) }, s.host, s.port);
+                            if ui.button(text).clicked() {
+                                pick = Some(s.clone());
+                                ui.close_menu();
+                            }
+                        }
+                        ui.separator();
+                        if ui.add_enabled(!self.settings.recent.is_empty(), egui::Button::new(tr("Clear history"))).clicked() {
+                            clear = true;
+                            ui.close_menu();
+                        }
+                    })
+                    .response
+                    .on_hover_text(tr("Recent servers"));
+                    if clear {
+                        self.settings.recent.clear();
+                        sites::save_settings(&self.settings);
+                    }
+                    if let Some(s) = pick {
+                        self.tab_for_site(&s, ctx);
+                        self.remember_recent(s);
                     }
                     if ui.button(tr("📒 Sites")).on_hover_text(tr("Saved servers")).clicked() {
                         self.show_sites = !self.show_sites;

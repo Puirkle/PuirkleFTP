@@ -2,7 +2,9 @@
 //! gets its own thread. Users see the folders ("mounts") given to them and
 //! their group, arranged under "/".
 
+use super::alerts::{self, Kind as AlertKind};
 use super::config::{ServerConfig, TlsMode, User};
+use super::history::{self, Action};
 use super::ipfilter::{self, Bans};
 use super::limit::{self, Bucket, SharedBucket};
 use super::vfs::{Node, Perms, Resolved, Vfs};
@@ -83,6 +85,8 @@ pub struct Shared {
     pub bytes_down: AtomicU64,
     pub bytes_up: AtomicU64,
     pub total_sessions: AtomicU64,
+    /// Disk use per user (lower-case name): when it was measured, and the bytes.
+    usage: Mutex<HashMap<String, (Instant, u64)>>,
 }
 
 impl Shared {
@@ -246,6 +250,7 @@ pub fn start_with_bans(
         bytes_down: AtomicU64::new(0),
         bytes_up: AtomicU64::new(0),
         total_sessions: AtomicU64::new(0),
+        usage: Mutex::new(HashMap::new()),
     });
 
     if shared.tls.is_some() {
@@ -253,9 +258,15 @@ pub fn start_with_bans(
         let (a, b, c, d) = (shared.clone(), shared.clone(), shared.clone(), Arc::downgrade(&shared));
         super::acme::spawn_renewer(
             move || a.config.read().map(|c| c.clone()).unwrap_or_default(),
-            move |kind, text| b.log(0, "", kind, text),
+            move |kind, text: String| {
+                if kind == LogKind::Err {
+                    alerts::notify(&b.config.read().map(|c| c.clone()).unwrap_or_default(), AlertKind::Problem, text.clone());
+                }
+                b.log(0, "", kind, text)
+            },
             move |cfg| {
                 if let Err(e) = super::config::reload_certificate(cfg) {
+                    alerts::notify(cfg, AlertKind::Problem, format!("Could not load the new certificate: {e}"));
                     c.log(0, "", LogKind::Err, format!("Could not load the new certificate: {e}"));
                 }
             },
@@ -701,6 +712,7 @@ impl Session {
                         self.cwd = "/".into();
                         self.shared.update_session(self.id, |s| s.user = display.clone());
                         self.log(LogKind::Ok, format!("Logged in as {display}"));
+                        alerts::notify(&cfg, AlertKind::Login, format!("{display} logged in from {}", self.peer.ip().to_canonical()));
                         self.reply(230, "Logged in.")?;
                     }
                     _ => {
@@ -709,6 +721,11 @@ impl Session {
                         let ip = self.peer.ip().to_canonical();
                         let banned = self.shared.bans.lock().map(|mut b| b.record_failure(ip, &cfg)).unwrap_or(false);
                         if banned {
+                            alerts::notify(
+                                &cfg,
+                                AlertKind::Ban,
+                                format!("Banned {ip} for {} minutes after {} failed logins (last tried user \"{name}\")", cfg.ban_minutes.max(1), cfg.ban_after_failed),
+                            );
                             self.log(
                                 LogKind::Err,
                                 format!(
@@ -856,8 +873,13 @@ impl Session {
                 match self.lookup(&v) {
                     Some(Resolved { node: Node::Real { is_mount_point: true, .. }, .. }) => self.reply(550, MOUNT_POINT_MSG)?,
                     Some(Resolved { perms, .. }) if !perms.delete => self.reply(550, "Permission denied: you may not delete here.")?,
-                    Some(Resolved { node: Node::Real { path, .. }, .. }) if path.is_file() => match fs::remove_file(&path) {
-                        Ok(()) => {
+                    Some(Resolved { node: Node::Real { path, .. }, .. }) if path.is_file() => match {
+                        let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                        fs::remove_file(&path).map(|_| size)
+                    } {
+                        Ok(size) => {
+                            self.adjust_usage(-(size as i64));
+                            self.record(Action::Delete, &v, size, Instant::now(), true, "");
                             self.log(LogKind::Ok, format!("Deleted {v}"));
                             self.reply(250, "Deleted.")?
                         }
@@ -927,6 +949,11 @@ impl Session {
                         "Cannot move between two different shared folders. Download and upload it instead.",
                     )?,
                     Some(Resolved { perms, .. }) if !perms.write => self.reply(553, "Permission denied: you may not rename here.")?,
+                    // Renaming "a.txt" to "a.exe" would get round the upload rules.
+                    Some(_) if from.path.is_file() && self.config().upload_refused(v.rsplit('/').next().unwrap_or("")).is_some() => {
+                        let why = self.config().upload_refused(v.rsplit('/').next().unwrap_or("")).unwrap_or_default();
+                        self.reply(553, &why)?
+                    }
                     Some(Resolved { node: Node::Real { path: to, .. }, .. }) => match fs::rename(&from.path, &to) {
                         Ok(()) => {
                             self.log(LogKind::Ok, format!("Renamed to {v}"));
@@ -1227,8 +1254,13 @@ impl Session {
             Ok(d) => d,
             Err(e) => return self.reply(425, &format!("Cannot open data connection: {e}")),
         };
-        let r = self.pump(&mut file, &mut data, &v, false);
+        let t0 = Instant::now();
+        let r = self.pump(&mut file, &mut data, &v, false, None);
         data.finish();
+        match &r {
+            Ok(n) => self.record(Action::Download, &v, *n, t0, true, ""),
+            Err(e) => self.record(Action::Download, &v, 0, t0, false, &e.to_string()),
+        }
         self.end_transfer(r, &v, false)
     }
 
@@ -1246,6 +1278,33 @@ impl Session {
         if path.exists() && !perms.delete && !append && offset == 0 {
             // Overwriting would destroy the old file: treat like delete.
             return self.deny(550, "Permission denied: you may not overwrite files.");
+        }
+        // Upload rules.
+        let cfg = self.config();
+        if let Some(why) = cfg.upload_refused(v.rsplit('/').next().unwrap_or("")) {
+            self.refused(&cfg, &v, &why);
+            return self.deny(553, &why);
+        }
+        // Quota and largest file: how many bytes this upload may write.
+        let old = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let kept = if append { old } else { offset.min(old) };
+        let mut room: Option<(u64, String)> = None;
+        if cfg.max_upload_mb > 0 {
+            let max = (cfg.max_upload_mb * 1024 * 1024).saturating_sub(kept);
+            room = Some((max, format!("Files may be at most {} MB on this server.", cfg.max_upload_mb)));
+        }
+        let quota = self.user.as_ref().map_or(0, |u| cfg.user_quota(u));
+        if quota > 0 {
+            let used = self.used_bytes().saturating_sub(old - kept);
+            if used >= quota {
+                let why = format!("Disk quota exceeded: {} of {} used.", crate::server::human_size(used), crate::server::human_size(quota));
+                self.refused(&cfg, &v, &why);
+                return self.deny(552, &why);
+            }
+            let left = quota - used;
+            if room.as_ref().map_or(true, |(r, _)| left < *r) {
+                room = Some((left, format!("Disk quota exceeded ({} allowed).", crate::server::human_size(quota))));
+            }
         }
         let opened = if append {
             fs::OpenOptions::new().create(true).append(true).open(&path)
@@ -1267,12 +1326,36 @@ impl Session {
             Ok(d) => d,
             Err(e) => return self.reply(425, &format!("Cannot open data connection: {e}")),
         };
-        let r = self.pump(&mut data, &mut file, &v, true).and_then(|n| file.flush().map(|_| n));
+        let t0 = Instant::now();
+        let r = self.pump(&mut data, &mut file, &v, true, room.as_ref().map(|r| r.0)).and_then(|n| file.flush().map(|_| n));
         data.finish();
+        match &r {
+            Ok(n) => {
+                self.adjust_usage(kept as i64 + *n as i64 - old as i64);
+                self.record(Action::Upload, &v, *n, t0, true, "");
+                let who = self.user.as_ref().map(|u| u.name.clone()).unwrap_or_default();
+                alerts::notify(&cfg, AlertKind::Upload, format!("{who} uploaded {v} ({})", crate::server::human_size(*n)));
+            }
+            Err(e) if e.kind() == io::ErrorKind::FileTooLarge => {
+                // Don't keep half a file that broke the limit.
+                drop(file);
+                if kept == 0 {
+                    let _ = fs::remove_file(&path);
+                }
+                self.forget_usage();
+                let why = room.map(|r| r.1).unwrap_or_default();
+                self.refused(&cfg, &v, &why);
+                return self.reply(552, &why);
+            }
+            Err(e) => {
+                self.forget_usage();
+                self.record(Action::Upload, &v, 0, t0, false, &e.to_string());
+            }
+        }
         self.end_transfer(r, &v, true)
     }
 
-    fn pump(&mut self, from: &mut dyn Read, to: &mut dyn Write, name: &str, upload: bool) -> io::Result<u64> {
+    fn pump(&mut self, from: &mut dyn Read, to: &mut dyn Write, name: &str, upload: bool, max: Option<u64>) -> io::Result<u64> {
         let info = TransferInfo {
             name: name.to_string(),
             upload,
@@ -1302,6 +1385,9 @@ impl Session {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => break Err(e),
             };
+            if max.is_some_and(|m| total + n as u64 > m) {
+                break Err(io::Error::new(io::ErrorKind::FileTooLarge, "upload limit reached"));
+            }
             global.throttle(n);
             let wait = own.take(n);
             if !wait.is_zero() {
@@ -1328,6 +1414,69 @@ impl Session {
         result
     }
 
+    /// Add a line to the transfer history (if it is turned on).
+    fn record(&self, action: Action, path: &str, bytes: u64, started: Instant, ok: bool, note: &str) {
+        if !self.config().keep_history {
+            return;
+        }
+        history::record(&history::Entry {
+            time: chrono::Utc::now().timestamp(),
+            user: self.user.as_ref().map(|u| u.name.clone()).unwrap_or_default(),
+            ip: self.peer.ip().to_canonical().to_string(),
+            action,
+            path: path.to_string(),
+            bytes,
+            secs: started.elapsed().as_secs_f64(),
+            ok,
+            note: note.to_string(),
+        });
+    }
+
+    /// An upload stopped by the rules or the quota: log, history, alert.
+    fn refused(&self, cfg: &ServerConfig, path: &str, why: &str) {
+        self.log(LogKind::Err, format!("Upload of {path} refused: {why}"));
+        self.record(Action::Refused, path, 0, Instant::now(), false, why);
+        let who = self.user.as_ref().map(|u| u.name.clone()).unwrap_or_default();
+        alerts::notify(cfg, AlertKind::Refused, format!("Upload of {path} by {who} refused: {why}"));
+    }
+
+    fn usage_key(&self) -> String {
+        self.user.as_ref().map(|u| u.name.to_lowercase()).unwrap_or_default()
+    }
+
+    /// Bytes stored in the folders this user can upload to (measured at most every 5 minutes).
+    fn used_bytes(&self) -> u64 {
+        let key = self.usage_key();
+        if let Some(&(at, n)) = self.shared.usage.lock().ok().and_then(|m| m.get(&key).copied()).as_ref() {
+            if at.elapsed() < Duration::from_secs(300) {
+                return n;
+            }
+        }
+        let cfg = self.config();
+        let Some(u) = self.user.as_ref() else { return 0 };
+        let n = disk_usage(&cfg.effective_mounts(u));
+        if let Ok(mut m) = self.shared.usage.lock() {
+            m.insert(key, (Instant::now(), n));
+        }
+        n
+    }
+
+    fn adjust_usage(&self, delta: i64) {
+        let key = self.usage_key();
+        if let Ok(mut m) = self.shared.usage.lock() {
+            if let Some(e) = m.get_mut(&key) {
+                e.1 = e.1.saturating_add_signed(delta);
+            }
+        }
+    }
+
+    fn forget_usage(&self) {
+        let key = self.usage_key();
+        if let Ok(mut m) = self.shared.usage.lock() {
+            m.remove(&key);
+        }
+    }
+
     fn end_transfer(&mut self, r: io::Result<u64>, name: &str, upload: bool) -> io::Result<()> {
         match r {
             Ok(n) => {
@@ -1341,6 +1490,30 @@ impl Session {
             }
         }
     }
+}
+
+/// Total size of the files in the writable folders (each folder counted once).
+pub fn disk_usage(mounts: &[super::config::Mount]) -> u64 {
+    let mut roots: Vec<PathBuf> = mounts
+        .iter()
+        .filter(|m| m.can_write)
+        .map(|m| fs::canonicalize(&m.real_path).unwrap_or_else(|_| PathBuf::from(&m.real_path)))
+        .collect();
+    roots.sort();
+    roots.dedup();
+    // Skip folders inside another one in the list.
+    let roots: Vec<&PathBuf> = roots.iter().filter(|r| !roots.iter().any(|o| o != *r && r.starts_with(o))).collect();
+    fn walk(p: &Path) -> u64 {
+        let Ok(rd) = fs::read_dir(p) else { return 0 };
+        rd.filter_map(|e| e.ok())
+            .map(|e| match e.file_type() {
+                Ok(t) if t.is_dir() => walk(&e.path()),
+                Ok(t) if t.is_file() => e.metadata().map(|m| m.len()).unwrap_or(0),
+                _ => 0, // links are not followed
+            })
+            .sum()
+    }
+    roots.into_iter().map(|r| walk(r)).sum()
 }
 
 // ---------------------------------------------------------------------------
@@ -1414,6 +1587,68 @@ fn mlsx_facts(e: &EntryInfo, p: Perms) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A real FTP session against the engine: upload rules, quota, history.
+    #[test]
+    fn quota_rules_and_history() {
+        use super::super::config::{Mount, User};
+        let dir = std::env::temp_dir().join(format!("puirkle-quota-{}", std::process::id()));
+        let root = dir.join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("existing.bin"), vec![1u8; 200_000]).unwrap();
+        std::env::set_var("PUIRKLE_SERVER_DIR", &dir);
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut user = User { name: "q".into(), quota_mb: 1, ..Default::default() };
+        user.set_password("pw");
+        user.mounts.push(Mount { virtual_path: "/".into(), real_path: root.display().to_string(), can_delete: true, ..Default::default() });
+        let cfg = ServerConfig {
+            port,
+            listen_ip: "127.0.0.1".into(),
+            tls: TlsMode::Off,
+            users: vec![user],
+            upload_block: "*.exe".into(),
+            passive_min: 0,
+            passive_max: 0,
+            ..Default::default()
+        };
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let server = start(cfg, tx, || {}).unwrap();
+
+        let mut ftp = suppaftp::FtpStream::connect(("127.0.0.1", port)).unwrap();
+        ftp.login("q", "pw").unwrap();
+        // Blocked name.
+        assert!(ftp.put_file("tool.EXE", &mut &b"MZ"[..]).is_err());
+        assert!(!root.join("tool.EXE").exists());
+        // Fits: 200 KB used + 600 KB.
+        ftp.put_file("a.bin", &mut &vec![2u8; 600_000][..]).unwrap();
+        // Would pass 1 MB: refused part-way, and the part is removed.
+        assert!(ftp.put_file("b.bin", &mut &vec![3u8; 600_000][..]).is_err());
+        assert!(!root.join("b.bin").exists());
+        // Renaming into a blocked name is refused too.
+        ftp.rename("a.bin", "a.exe").unwrap_err();
+        // Deleting frees space, then it fits.
+        ftp.rm("existing.bin").unwrap();
+        ftp.put_file("b.bin", &mut &vec![3u8; 400_000][..]).unwrap();
+        assert_eq!(ftp.retr_as_buffer("b.bin").unwrap().into_inner().len(), 400_000);
+        let _ = ftp.quit();
+        server.stop();
+
+        let h = super::super::history::recent(100);
+        let kinds: Vec<(Action, bool)> = h.iter().rev().map(|e| (e.action, e.ok)).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (Action::Refused, false),
+                (Action::Upload, true),
+                (Action::Refused, false),
+                (Action::Delete, true),
+                (Action::Upload, true),
+                (Action::Download, true),
+            ]
+        );
+        assert!(h.iter().all(|e| e.user == "q"));
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn listing_parses_with_suppaftp() {

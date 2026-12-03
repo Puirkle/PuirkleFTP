@@ -27,6 +27,7 @@ enum Tab {
     Dashboard,
     Users,
     Groups,
+    History,
     Settings,
 }
 
@@ -84,6 +85,14 @@ pub struct ServerApp {
     /// The Let's Encrypt certificate on disk, and a fetch started from this window.
     acme_info: Option<acme::CertInfo>,
     acme_job: Option<Receiver<Result<String, String>>>,
+    /// History tab: entries read from history.jsonl, and the filter.
+    history: Vec<super::history::Entry>,
+    history_filter: String,
+    /// "Send a test" for alerts, running in the background.
+    alert_test: Option<Receiver<Result<(), String>>>,
+    /// Disk use of the selected user (measured in the background).
+    usage_rx: Option<Receiver<(String, u64)>>,
+    usage: Option<(String, u64)>,
 }
 
 fn lan_ip() -> Option<IpAddr> {
@@ -286,6 +295,11 @@ impl ServerApp {
             pw_confirm: String::new(),
             acme_info: acme::cert_info(),
             acme_job: None,
+            history: Vec::new(),
+            history_filter: String::new(),
+            alert_test: None,
+            usage_rx: None,
+            usage: None,
         };
         app.locked = app.config.has_window_password();
         app.check_firewall(&cc.egui_ctx);
@@ -726,6 +740,7 @@ impl ServerApp {
                     (Tab::Dashboard, tr("📊  Dashboard")),
                     (Tab::Users, tr("👤  Users")),
                     (Tab::Groups, tr("👥  Groups")),
+                    (Tab::History, tr("🕘  History")),
                     (Tab::Settings, tr("⚙  Settings")),
                 ] {
                     let sel = self.tab == t;
@@ -735,6 +750,9 @@ impl ServerApp {
                         .clicked()
                     {
                         self.tab = t;
+                        if t == Tab::History {
+                            self.history = super::history::recent(5000);
+                        }
                         if t == Tab::Settings {
                             self.draft = self.config.clone();
                             self.fingerprint = config::certificate_fingerprint(&self.config);
@@ -1040,6 +1058,21 @@ impl ServerApp {
             self.user_sel = Some(i);
             self.user_edit = self.config.users[i].clone();
             self.new_password.clear();
+            // Measure the user's disk use in the background (big folders take a while).
+            let u = self.user_edit.clone();
+            let mounts = self.config.effective_mounts(&u);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let ctx = ui.ctx().clone();
+            std::thread::spawn(move || {
+                let _ = tx.send((u.name, super::ftpd::disk_usage(&mounts)));
+                ctx.request_repaint();
+            });
+            self.usage = None;
+            self.usage_rx = Some(rx);
+        }
+        if let Some(r) = self.usage_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.usage = Some(r);
+            self.usage_rx = None;
         }
         if add {
             self.user_sel = None;
@@ -1105,6 +1138,19 @@ impl ServerApp {
                 ui.label(RichText::new(tr("0 = use the group's limit (or none)")).small().color(muted()));
             });
             ui.end_row();
+
+            ui.label(tr("Disk quota"));
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut u.quota_mb).range(0..=100_000_000).suffix(" MB"));
+                ui.label(RichText::new(tr("0 = use the group's quota (or none)")).small().color(muted()));
+            });
+            ui.end_row();
+            if let Some((name, used)) = self.usage.as_ref().filter(|(n, _)| n.eq_ignore_ascii_case(&u.name)) {
+                let _ = name;
+                ui.label(tr(""));
+                ui.label(RichText::new(trf("Now using {} in the folders this user can upload to", &[&crate::server::human_size(*used)])).small().color(muted()));
+                ui.end_row();
+            }
 
             ui.label(tr(""));
             ui.checkbox(&mut u.enabled, tr("Account enabled"));
@@ -1251,6 +1297,12 @@ impl ServerApp {
                 ui.label(tr("⬆"));
                 speed_field(ui, &mut g.max_up_kbps);
                 ui.label(RichText::new(tr("per transfer, 0 = no limit")).small().color(muted()));
+            });
+            ui.end_row();
+            ui.label(tr("Disk quota"));
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut g.quota_mb).range(0..=100_000_000).suffix(" MB"));
+                ui.label(RichText::new(tr("for each member, 0 = none")).small().color(muted()));
             });
             ui.end_row();
         });
@@ -1515,6 +1567,29 @@ impl ServerApp {
             });
             ui.end_row();
 
+            ui.label(tr("Upload rules"));
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(tr("Never allow"));
+                    ui.add(egui::TextEdit::singleline(&mut d.upload_block).hint_text(tr("e.g. *.exe; *.bat; *.cmd")).desired_width(240.0));
+                });
+                ui.horizontal(|ui| {
+                    ui.label(tr("Only allow"));
+                    ui.add(egui::TextEdit::singleline(&mut d.upload_only).hint_text(tr("empty = any file, e.g. *.jpg; *.pdf")).desired_width(240.0));
+                });
+                ui.horizontal(|ui| {
+                    ui.label(tr("Largest file"));
+                    ui.add(egui::DragValue::new(&mut d.max_upload_mb).range(0..=10_000_000).suffix(" MB"));
+                    ui.label(RichText::new(tr("0 = any size")).small().color(muted()));
+                });
+                ui.label(RichText::new(tr("Names are matched without caring about capitals; * means anything. Renaming into a blocked name is refused too.")).small().color(muted()));
+            });
+            ui.end_row();
+
+            ui.label(tr("Transfer history"));
+            ui.checkbox(&mut d.keep_history, tr("Keep a list of uploads, downloads and deletes (History tab)"));
+            ui.end_row();
+
             ui.label(tr("Welcome message"));
             ui.add(egui::TextEdit::singleline(&mut d.welcome).desired_width(320.0));
             ui.end_row();
@@ -1567,6 +1642,8 @@ impl ServerApp {
             self.fetch_certificate(ui.ctx());
         }
         ui.add_space(14.0);
+        self.alerts_section(ui);
+        ui.add_space(14.0);
         self.appearance_section(ui);
         ui.add_space(14.0);
         self.window_password_section(ui);
@@ -1592,6 +1669,157 @@ impl ServerApp {
                 Err(e) => self.info(LogKind::Err, format!("Could not change the Start menu shortcut: {e}")),
             }
         }
+    }
+
+    fn alerts_section(&mut self, ui: &mut egui::Ui) {
+        if let Some(rx) = &self.alert_test {
+            if let Ok(r) = rx.try_recv() {
+                self.alert_test = None;
+                match r {
+                    Ok(()) => self.info(LogKind::Ok, tr("Test notification sent")),
+                    Err(e) => self.info(LogKind::Err, trf("Could not send the test notification: {}", &[&e])),
+                }
+            } else {
+                ui.ctx().request_repaint_after(Duration::from_millis(300));
+            }
+        }
+        ui.label(RichText::new(tr("Notifications")).strong());
+        let mut test = false;
+        egui::Frame::none().fill(pane_bg()).rounding(8.0).inner_margin(12.0).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let a = &mut self.draft.alerts;
+            egui::Grid::new("alerts").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                ui.label(tr("Discord webhook"));
+                ui.add(egui::TextEdit::singleline(&mut a.discord_webhook).password(true).hint_text("https://discord.com/api/webhooks/…").desired_width(360.0));
+                ui.end_row();
+                ui.label(tr("Telegram bot"));
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut a.telegram_token).password(true).hint_text(tr("bot token")).desired_width(220.0));
+                    ui.add(egui::TextEdit::singleline(&mut a.telegram_chat).hint_text(tr("chat id")).desired_width(130.0));
+                });
+                ui.end_row();
+                ui.label(tr("Other webhook"));
+                ui.add(egui::TextEdit::singleline(&mut a.webhook).password(true).hint_text(tr("any URL that takes JSON {\"text\": …}")).desired_width(360.0));
+                ui.end_row();
+                ui.label(tr("Tell me when"));
+                ui.vertical(|ui| {
+                    ui.checkbox(&mut a.on_ban, tr("an address is banned for wrong passwords"));
+                    ui.checkbox(&mut a.on_refused, tr("an upload is refused (quota or upload rules)"));
+                    ui.checkbox(&mut a.on_problem, tr("something goes wrong (e.g. the certificate cannot be renewed)"));
+                    ui.checkbox(&mut a.on_login, tr("a user logs in"));
+                    ui.checkbox(&mut a.on_upload, tr("a file is uploaded"));
+                });
+                ui.end_row();
+            });
+            ui.horizontal(|ui| {
+                let can = a.any_target() && self.alert_test.is_none();
+                if ui.add_enabled(can, egui::Button::new(tr("📨 Send a test"))).clicked() {
+                    test = true;
+                }
+                if self.alert_test.is_some() {
+                    ui.spinner();
+                }
+                ui.label(RichText::new(tr("Click 💾 Save settings above to keep these. LINE Notify was closed by LINE in 2025; use Telegram or Discord instead.")).small().color(muted()));
+            });
+        });
+        if test {
+            let a = self.draft.alerts.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(super::alerts::send_now(&a, "Test notification. Notifications are working."));
+            });
+            self.alert_test = Some(rx);
+        }
+    }
+
+    // ----- history ---------------------------------------------------------
+
+    fn history_tab(&mut self, ui: &mut egui::Ui) {
+        use super::history::Action;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(tr("Transfer history")).strong().size(16.0));
+            ui.add_space(10.0);
+            ui.add(egui::TextEdit::singleline(&mut self.history_filter).hint_text(tr("Filter by user, address or file…")).desired_width(240.0));
+            if ui.button(tr("🔄 Refresh")).clicked() {
+                self.history = super::history::recent(5000);
+            }
+            if ui.button(tr("Export CSV…")).clicked() {
+                if let Some(p) = rfd::FileDialog::new().set_file_name("puirkleftp-history.csv").add_filter("CSV", &["csv"]).save_file() {
+                    match super::history::export_csv(&self.history, &p) {
+                        Ok(()) => self.info(LogKind::Ok, trf("Saved {}", &[&p.display()])),
+                        Err(e) => self.info(LogKind::Err, e.to_string()),
+                    }
+                }
+            }
+        });
+        if !self.config.keep_history {
+            ui.label(RichText::new(tr("History is turned off in Settings.")).color(warn()));
+        }
+        ui.add_space(6.0);
+        let f = self.history_filter.trim().to_lowercase();
+        let rows: Vec<&super::history::Entry> = self
+            .history
+            .iter()
+            .filter(|e| f.is_empty() || e.user.to_lowercase().contains(&f) || e.ip.contains(&f) || e.path.to_lowercase().contains(&f))
+            .collect();
+        if rows.is_empty() {
+            ui.label(RichText::new(tr("Nothing here yet. Uploads, downloads and deletes show up here.")).color(muted()));
+            return;
+        }
+        ui.label(RichText::new(trf("{} entries (newest first)", &[&rows.len()])).small().color(muted()));
+        egui_extras::TableBuilder::new(ui)
+            .striped(true)
+            .column(egui_extras::Column::exact(150.0))
+            .column(egui_extras::Column::exact(90.0))
+            .column(egui_extras::Column::exact(110.0))
+            .column(egui_extras::Column::exact(105.0))
+            .column(egui_extras::Column::remainder().at_least(160.0).clip(true))
+            .column(egui_extras::Column::exact(80.0))
+            .header(22.0, |mut h| {
+                for c in ["Time", "User", "Address", "Action", "File", "Size"] {
+                    h.col(|ui| {
+                        ui.label(RichText::new(tr(c)).strong());
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(22.0, rows.len(), |mut row| {
+                    let e = rows[row.index()];
+                    let when = chrono::DateTime::from_timestamp(e.time, 0)
+                        .map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S").to_string())
+                        .unwrap_or_default();
+                    row.col(|ui| {
+                        ui.label(when);
+                    });
+                    row.col(|ui| {
+                        ui.label(&e.user);
+                    });
+                    row.col(|ui| {
+                        ui.label(&e.ip);
+                    });
+                    row.col(|ui| {
+                        let (icon, col) = match (e.action, e.ok) {
+                            (_, false) => ("✖", err()),
+                            (Action::Upload, _) => ("⬆", ok()),
+                            (Action::Download, _) => ("⬇", info_text()),
+                            (Action::Delete, _) => ("🗑", warn()),
+                            (Action::Refused, _) => ("⛔", err()),
+                        };
+                        ui.label(RichText::new(format!("{icon} {}", tr(e.action.label()))).color(col));
+                    });
+                    row.col(|ui| {
+                        let r = ui.label(&e.path);
+                        if !e.note.is_empty() {
+                            r.on_hover_text(&e.note);
+                        }
+                    });
+                    row.col(|ui| {
+                        if e.bytes > 0 {
+                            ui.label(crate::server::human_size(e.bytes));
+                        }
+                    });
+                });
+            });
     }
 
     fn firewall_section(&mut self, ui: &mut egui::Ui) {
@@ -1723,6 +1951,7 @@ impl eframe::App for ServerApp {
                     Tab::Dashboard => self.dashboard(ui),
                     Tab::Users => self.users(ui),
                     Tab::Groups => self.groups(ui),
+                    Tab::History => self.history_tab(ui),
                     Tab::Settings => self.settings(ui),
                 });
             });

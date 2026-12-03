@@ -52,6 +52,8 @@ still cannot open, a message says why. To force one renderer, set `PUIRKLE_RENDE
   - Drop files from Explorer onto the window
   - Use the Upload / Download buttons or the right-click menu
   - Folders are copied with everything inside them
+- **Quick connect history**: the ▼ button next to *Connect* lists the last 10 servers you connected
+  to, like FileZilla's Quickconnect menu (passwords encrypted like saved sites). *Clear history* empties it.
 - **Several servers at once**: each server gets its own tab (`Ctrl+T` for a new tab, `Ctrl+W` to close one).
 - **Fast transfers**: several files are copied at the same time (2 by default, up to 10 per tab), even
   inside one big folder. Transfers use their own connections, so you can keep browsing meanwhile.
@@ -93,9 +95,15 @@ are encrypted the first time this version starts.
    permissions (download, upload, delete). Users can never leave their folders.
 2. Click **▶ Start server**. The dashboard shows the address to connect to, who is connected, what
    they are transferring, and a **Kick** button.
-3. **Groups** let several users share the same folders and speed limits. A user's own folder wins
-   if both use the same name.
-4. Under **Settings** you can change:
+3. **Groups** let several users share the same folders, speed limits and disk quota. A user's own
+   folder wins if both use the same name.
+   - **Disk quota** (per user, or per member of a group): the most a user may store in the folders
+     they can upload to. An upload that would go over it is stopped and the partial file removed.
+     The user's form shows how much they use now.
+4. **History** lists every upload, download, delete and refused upload: time, user, address, file
+   and size. Filter it, or **Export CSV…** for Excel. It is kept in `history.jsonl` in the settings
+   folder (turn it off under Settings).
+5. Under **Settings** you can change:
    - the port (default 21), and whether only this PC or the whole network can connect
    - encryption: plain FTP, FTP and FTPS, or FTPS only. A self-signed certificate is made
      automatically; in PuirkleFTP, pick *FTPS (allow self-signed)*.
@@ -113,7 +121,14 @@ are encrypted the first time this version starts.
    - **IP blocking**: addresses or ranges (such as `192.168.1.0/24`) to block, or to allow only.
      After 5 wrong passwords within 10 minutes, an address is banned for 60 minutes; the numbers
      can be changed. Banned addresses are listed on the dashboard with an **Unban** button.
+   - **upload rules**: file names that may never be uploaded (such as `*.exe; *.bat`), or the only
+     ones that may (such as `*.jpg; *.pdf`), and the largest file allowed. Renaming a file into a
+     blocked name is refused too.
    - passive ports, public IP, connection limit, welcome message, and start on launch
+   - **Notifications** to a Discord webhook, a Telegram bot, or any webhook that takes JSON
+     `{"text": "…"}`: when an address is banned, an upload is refused, something goes wrong (such as
+     a certificate that cannot be renewed), and optionally on every login or upload. *Send a test*
+     checks the setup. (LINE Notify was shut down by LINE in 2025, so it is not offered.)
    - **Window password**: the server window asks for it when it opens, so other people using the
      PC cannot change users or settings. The server keeps running while the window is locked.
      If you forget it, run `PuirkleFTP-Server.exe --reset-window-password` as an administrator.
@@ -253,6 +268,8 @@ download) and needs only an empty start folder. Set `PUIRKLE_TEST_ACTIVE=1` to u
 | `src/server/config.rs` | Server settings, users, certificate |
 | `src/server/ui.rs` | Server window |
 | `src/server/vfs.rs` | Users' folders (mounts) and permissions |
+| `src/server/history.rs` | Transfer history (history.jsonl, CSV export) |
+| `src/server/alerts.rs` | Notifications to Discord, Telegram and webhooks |
 | `src/server/ipfilter.rs` | IP allow / deny rules and auto-ban |
 | `src/server/limit.rs` | Server speed limits |
 | `src/server/runner.rs` | Headless / service loop: status file, log, live settings reload |

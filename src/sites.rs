@@ -73,6 +73,8 @@ pub struct Settings {
     pub proxy: crate::model::Proxy,
     pub light_theme: bool,
     pub language: crate::i18n::Lang,
+    /// Quick connect history, newest first (passwords encrypted like saved sites).
+    pub recent: Vec<crate::model::Site>,
 }
 
 impl Default for Settings {
@@ -89,6 +91,7 @@ impl Default for Settings {
             proxy: crate::model::Proxy { port: 1080, ..Default::default() },
             light_theme: false,
             language: crate::i18n::Lang::default(),
+            recent: Vec::new(),
         }
     }
 }
