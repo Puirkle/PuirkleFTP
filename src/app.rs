@@ -18,6 +18,7 @@ use crate::ftp::{
 use crate::local;
 use crate::model::{format_time, human_size, perms_text, ExistsAction, FileEntry, Protocol, ProxyKind, Site};
 use crate::sites::{self, Settings};
+use crate::i18n::{tr, trf};
 use crate::theme::*;
 use crate::update::Updater;
 
@@ -388,6 +389,9 @@ pub struct PuirkleApp {
     show_sites: bool,
     site_sel: Option<usize>,
     site_edit: Site,
+
+    /// Folder sync jobs window and scheduler.
+    sync_jobs: crate::syncjob::SyncManager,
 }
 
 impl PuirkleApp {
@@ -395,6 +399,8 @@ impl PuirkleApp {
         setup_style(&cc.egui_ctx);
         let (xfer, xfer_rx) = TransferShared::new(cc.egui_ctx.clone());
         let settings = sites::load_settings();
+        crate::i18n::set(settings.language);
+        apply_theme(&cc.egui_ctx, settings.light_theme);
 
         let start = dirs::home_dir()
             .or_else(|| std::env::current_dir().ok())
@@ -432,10 +438,11 @@ impl PuirkleApp {
             show_sites: false,
             site_sel: None,
             site_edit: Site::default(),
+            sync_jobs: crate::syncjob::SyncManager::new(),
         };
         app.apply_settings();
         app.local_go(start);
-        app.log(LogKind::Info, "Welcome to PuirkleFTP! Type a server address above and press Connect.");
+        app.log(LogKind::Info, tr("Welcome to PuirkleFTP! Type a server address above and press Connect."));
         app.load_queue();
         crate::shortcut::ensure("PuirkleFTP", "PuirkleFTP - simple FTP, FTPS and SFTP client", false);
         if app.settings.check_updates {
@@ -463,6 +470,7 @@ impl PuirkleApp {
         crate::limit::download().set_rate(s.limit_down_kb * 1024);
         crate::limit::upload().set_rate(s.limit_up_kb * 1024);
         crate::net::set_proxy(&s.proxy);
+        crate::i18n::set(s.language);
     }
 
     // ----- tabs ------------------------------------------------------------
@@ -1413,59 +1421,63 @@ impl PuirkleApp {
 
     fn menu_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("menu")
-            .frame(egui::Frame::none().fill(DEEP_BG).inner_margin(egui::Margin::symmetric(8.0, 2.0)))
+            .frame(egui::Frame::none().fill(deep_bg()).inner_margin(egui::Margin::symmetric(8.0, 2.0)))
             .show(ctx, |ui| {
                 egui::menu::bar(ui, |ui| {
-                    ui.menu_button("File", |ui| {
-                        if ui.button("📒 Site Manager…").clicked() {
+                    ui.menu_button(tr("File"), |ui| {
+                        if ui.button(tr("📒 Site Manager…")).clicked() {
                             self.show_sites = true;
                             ui.close_menu();
                         }
+                        if ui.button(tr("🔁 Folder sync…")).clicked() {
+                            self.sync_jobs.open = true;
+                            ui.close_menu();
+                        }
                         ui.separator();
-                        if ui.button("➕ New tab            Ctrl+T").clicked() {
+                        if ui.button(tr("➕ New tab            Ctrl+T")).clicked() {
                             self.new_tab(ctx);
                             ui.close_menu();
                         }
-                        if ui.button("Close tab           Ctrl+W").clicked() {
+                        if ui.button(tr("Close tab           Ctrl+W")).clicked() {
                             self.close_tab(self.cur, ctx);
                             ui.close_menu();
                         }
                         ui.separator();
-                        if ui.button("⚙ Options…").clicked() {
+                        if ui.button(tr("⚙ Options…")).clicked() {
                             self.options = Some(self.settings.clone());
                             ui.close_menu();
                         }
                         ui.separator();
-                        if ui.button("Exit").clicked() {
+                        if ui.button(tr("Exit")).clicked() {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                     });
-                    ui.menu_button("View", |ui| {
-                        let mut changed = ui.checkbox(&mut self.settings.show_log, "Message log").changed();
-                        changed |= ui.checkbox(&mut self.settings.show_trees, "Folder trees").changed();
+                    ui.menu_button(tr("View"), |ui| {
+                        let mut changed = ui.checkbox(&mut self.settings.show_log, tr("Message log")).changed();
+                        changed |= ui.checkbox(&mut self.settings.show_trees, tr("Folder trees")).changed();
                         if changed {
                             self.save_settings();
                         }
                         ui.separator();
-                        ui.checkbox(&mut self.compare, "Compare folders")
-                            .on_hover_text("Yellow: only on this side · Red: size differs · Green: newer than the other side");
+                        ui.checkbox(&mut self.compare, tr("Compare folders"))
+                            .on_hover_text(tr("Yellow: only on this side · Red: size differs · Green: newer than the other side"));
                         let mut sync = self.t.sync.is_some();
                         if ui
-                            .checkbox(&mut sync, "Synchronized browsing")
-                            .on_hover_text("Opening a folder on one side opens the same folder on the other side")
+                            .checkbox(&mut sync, tr("Synchronized browsing"))
+                            .on_hover_text(tr("Opening a folder on one side opens the same folder on the other side"))
                             .changed()
                         {
                             self.toggle_sync();
                         }
                         ui.separator();
-                        if ui.button("⟳ Refresh both sides   F5").clicked() {
+                        if ui.button(tr("⟳ Refresh both sides   F5")).clicked() {
                             self.refresh(Side::Local);
                             self.refresh(Side::Remote);
                             ui.close_menu();
                         }
                     });
-                    ui.menu_button("Transfer", |ui| {
-                        ui.label(RichText::new("When a file already exists:").small().color(MUTED));
+                    ui.menu_button(tr("Transfer"), |ui| {
+                        ui.label(RichText::new(tr("When a file already exists:")).small().color(muted()));
                         for a in ExistsAction::ALL {
                             if ui.radio(self.settings.exists_action == a, a.label()).clicked() {
                                 self.set_exists_action(a);
@@ -1479,24 +1491,24 @@ impl PuirkleApp {
                             .filter(|q| matches!(q.status, QStatus::Failed(_) | QStatus::Cancelled))
                             .map(|q| q.id)
                             .collect();
-                        if ui.add_enabled(!failed.is_empty(), egui::Button::new("⟳ Retry failed transfers")).clicked() {
+                        if ui.add_enabled(!failed.is_empty(), egui::Button::new(tr("⟳ Retry failed transfers"))).clicked() {
                             self.retry(failed, ctx);
                             ui.close_menu();
                         }
-                        if ui.button("⚙ Speed limits and parallel transfers…").clicked() {
+                        if ui.button(tr("⚙ Speed limits and parallel transfers…")).clicked() {
                             self.options = Some(self.settings.clone());
                             ui.close_menu();
                         }
-                        if ui.button("Cancel all transfers").clicked() {
+                        if ui.button(tr("Cancel all transfers")).clicked() {
                             for q in &self.queue {
                                 q.cancel.store(true, Ordering::SeqCst);
                             }
                             ui.close_menu();
                         }
                     });
-                    ui.menu_button("Server", |ui| {
+                    ui.menu_button(tr("Server"), |ui| {
                         if ui
-                            .add_enabled(self.t.active_site.is_some() || !self.t.form.host.is_empty(), egui::Button::new("Reconnect"))
+                            .add_enabled(self.t.active_site.is_some() || !self.t.form.host.is_empty(), egui::Button::new(tr("Reconnect")))
                             .clicked()
                         {
                             let site = self.t.active_site.clone();
@@ -1506,35 +1518,35 @@ impl PuirkleApp {
                             }
                             ui.close_menu();
                         }
-                        if ui.add_enabled(self.t.conn != ConnState::Disconnected, egui::Button::new("Disconnect")).clicked() {
+                        if ui.add_enabled(self.t.conn != ConnState::Disconnected, egui::Button::new(tr("Disconnect"))).clicked() {
                             self.disconnect();
                             ui.close_menu();
                         }
                         ui.separator();
                         let connected = self.t.conn == ConnState::Connected;
-                        if ui.add_enabled(connected, egui::Button::new("🔍 Search files on the server…")).clicked() {
+                        if ui.add_enabled(connected, egui::Button::new(tr("🔍 Search files on the server…"))).clicked() {
                             self.open_search();
                             ui.close_menu();
                         }
                         if ui
-                            .add_enabled(connected && !self.t.remote.sel.is_empty(), egui::Button::new("🔒 File permissions…"))
+                            .add_enabled(connected && !self.t.remote.sel.is_empty(), egui::Button::new(tr("🔒 File permissions…")))
                             .clicked()
                         {
                             self.handle_action(Side::Remote, PaneAction::Chmod);
                             ui.close_menu();
                         }
                     });
-                    ui.menu_button("Help", |ui| {
-                        if ui.button("Check for updates…").clicked() {
+                    ui.menu_button(tr("Help"), |ui| {
+                        if ui.button(tr("Check for updates…")).clicked() {
                             self.updater.check_now(ctx, true);
                             ui.close_menu();
                         }
-                        if ui.checkbox(&mut self.settings.check_updates, "Check for updates at startup").changed() {
+                        if ui.checkbox(&mut self.settings.check_updates, tr("Check for updates at startup")).changed() {
                             self.save_settings();
                         }
                         let mut on = crate::shortcut::is_present("PuirkleFTP");
                         if !crate::update::installed()
-                            && ui.checkbox(&mut on, "Show in the Start menu and Windows Search").changed()
+                            && ui.checkbox(&mut on, tr("Show in the Start menu and Windows Search")).changed()
                         {
                             let r = if on {
                                 crate::shortcut::add("PuirkleFTP", "PuirkleFTP - simple FTP, FTPS and SFTP client", false)
@@ -1548,7 +1560,7 @@ impl PuirkleApp {
                             }
                         }
                         ui.separator();
-                        if ui.button("About PuirkleFTP").clicked() {
+                        if ui.button(tr("About PuirkleFTP")).clicked() {
                             self.dialog = Some(Dialog::About);
                             ui.close_menu();
                         }
@@ -1563,32 +1575,32 @@ impl PuirkleApp {
         egui::TopBottomPanel::top("top")
             .frame(
                 egui::Frame::none()
-                    .fill(Color32::from_rgb(28, 26, 40))
+                    .fill(bar_bg())
                     .inner_margin(egui::Margin::symmetric(12.0, 10.0)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("PuirkleFTP").size(18.0).strong().color(ACCENT));
+                    ui.label(RichText::new(tr("PuirkleFTP")).size(18.0).strong().color(ACCENT));
                     ui.add_space(12.0);
 
                     let editable = self.t.conn == ConnState::Disconnected;
                     let mut submit = false;
                     ui.add_enabled_ui(editable, |ui| {
-                        ui.label("Host");
+                        ui.label(tr("Host"));
                         let r = ui.add(
                             egui::TextEdit::singleline(&mut self.t.form.host)
-                                .hint_text("ftp.example.com or sftp://host")
+                                .hint_text(tr("ftp.example.com or sftp://host"))
                                 .desired_width(150.0),
                         );
                         submit |= r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                        ui.label("User");
+                        ui.label(tr("User"));
                         let r = ui.add(
                             egui::TextEdit::singleline(&mut self.t.form.user)
-                                .hint_text("anonymous")
+                                .hint_text(tr("anonymous"))
                                 .desired_width(95.0),
                         );
                         submit |= r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                        ui.label("Password");
+                        ui.label(tr("Password"));
                         let r = ui.add(
                             egui::TextEdit::singleline(&mut self.t.form.password)
                                 .password(!self.show_password)
@@ -1596,13 +1608,13 @@ impl PuirkleApp {
                         );
                         submit |= r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                         if ui
-                            .small_button("👁")
-                            .on_hover_text("Show / hide password")
+                            .small_button(tr("👁"))
+                            .on_hover_text(tr("Show / hide password"))
                             .clicked()
                         {
                             self.show_password = !self.show_password;
                         }
-                        ui.label("Port");
+                        ui.label(tr("Port"));
                         let r = ui.add(egui::TextEdit::singleline(&mut self.t.port_text).desired_width(44.0));
                         submit |= r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                         let before = self.t.form.protocol;
@@ -1625,31 +1637,31 @@ impl PuirkleApp {
 
                     match self.t.conn {
                         ConnState::Disconnected => {
-                            if ui.add(accent_button("⚡ Connect")).clicked() {
+                            if ui.add(accent_button(tr("⚡ Connect"))).clicked() {
                                 self.quick_connect();
                             }
                         }
                         ConnState::Connecting => {
                             ui.spinner();
-                            if ui.button("Cancel").clicked() {
+                            if ui.button(tr("Cancel")).clicked() {
                                 self.disconnect();
                             }
                         }
                         ConnState::Connected => {
                             if ui
-                                .add(egui::Button::new(RichText::new("Disconnect").color(Color32::WHITE)).fill(Color32::from_rgb(120, 40, 50)))
+                                .add(egui::Button::new(RichText::new(tr("Disconnect")).color(Color32::WHITE)).fill(Color32::from_rgb(120, 40, 50)))
                                 .clicked()
                             {
                                 self.disconnect();
                             }
                         }
                     }
-                    if ui.button("📒 Sites").on_hover_text("Saved servers").clicked() {
+                    if ui.button(tr("📒 Sites")).on_hover_text(tr("Saved servers")).clicked() {
                         self.show_sites = !self.show_sites;
                     }
                     if ui
-                        .button("➕ Tab")
-                        .on_hover_text("Connect to another server at the same time, in a new tab (Ctrl+T)")
+                        .button(tr("➕ Tab"))
+                        .on_hover_text(tr("Connect to another server at the same time, in a new tab (Ctrl+T)"))
                         .clicked()
                     {
                         self.new_tab(ctx);
@@ -1664,18 +1676,18 @@ impl PuirkleApp {
         egui::TopBottomPanel::bottom("status")
             .frame(
                 egui::Frame::none()
-                    .fill(Color32::from_rgb(20, 19, 28))
+                    .fill(deep_bg())
                     .inner_margin(egui::Margin::symmetric(12.0, 4.0)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     let (color, text) = match self.t.conn {
-                        ConnState::Disconnected => (MUTED, "Not connected".to_string()),
-                        ConnState::Connecting => (WARN, "Connecting…".to_string()),
+                        ConnState::Disconnected => (muted(), "Not connected".to_string()),
+                        ConnState::Connecting => (warn(), "Connecting…".to_string()),
                         ConnState::Connected => {
                             let s = self.t.active_site.as_ref();
                             (
-                                OK,
+                                ok(),
                                 format!(
                                     "Connected to {} ({})",
                                     s.map(|s| s.host.as_str()).unwrap_or(""),
@@ -1713,7 +1725,7 @@ impl PuirkleApp {
             .resizable(true)
             .default_height(58.0)
             .min_height(36.0)
-            .frame(egui::Frame::none().fill(DEEP_BG).inner_margin(egui::Margin::symmetric(10.0, 4.0)))
+            .frame(egui::Frame::none().fill(deep_bg()).inner_margin(egui::Margin::symmetric(10.0, 4.0)))
             .show(ctx, |ui| {
                 self.log_ui(ui);
             });
@@ -1735,12 +1747,12 @@ impl PuirkleApp {
                     .collect();
                 let done = self.queue.iter().filter(|q| q.status == QStatus::Done).count();
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.tab, BottomTab::Queued, format!("Queued files ({queued})"));
-                    ui.selectable_value(&mut self.tab, BottomTab::Failed, format!("Failed transfers ({})", failed.len()));
-                    ui.selectable_value(&mut self.tab, BottomTab::Successful, format!("Successful transfers ({done})"));
+                    ui.selectable_value(&mut self.tab, BottomTab::Queued, trf("Queued files ({})", &[&queued]));
+                    ui.selectable_value(&mut self.tab, BottomTab::Failed, trf("Failed transfers ({})", &[&failed.len()]));
+                    ui.selectable_value(&mut self.tab, BottomTab::Successful, trf("Successful transfers ({})", &[&done]));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| match self.tab {
                         BottomTab::Queued => {
-                            if ui.add_enabled(queued > 0, egui::Button::new("Cancel all")).clicked() {
+                            if ui.add_enabled(queued > 0, egui::Button::new(tr("Cancel all"))).clicked() {
                                 for q in &self.queue {
                                     q.cancel.store(true, Ordering::SeqCst);
                                 }
@@ -1757,17 +1769,17 @@ impl PuirkleApp {
                                 });
                         }
                         BottomTab::Failed => {
-                            if ui.add_enabled(!failed.is_empty(), egui::Button::new("Clear")).clicked() {
+                            if ui.add_enabled(!failed.is_empty(), egui::Button::new(tr("Clear"))).clicked() {
                                 self.queue.retain(|q| !matches!(q.status, QStatus::Failed(_) | QStatus::Cancelled));
                                 self.queue_dirty = true;
                             }
-                            if ui.add_enabled(!failed.is_empty(), accent_button("⟳ Retry all")).clicked() {
+                            if ui.add_enabled(!failed.is_empty(), accent_button(tr("⟳ Retry all"))).clicked() {
                                 self.retry(failed.clone(), ctx);
                                 self.tab = BottomTab::Queued;
                             }
                         }
                         BottomTab::Successful => {
-                            if ui.add_enabled(done > 0, egui::Button::new("Clear")).clicked() {
+                            if ui.add_enabled(done > 0, egui::Button::new(tr("Clear"))).clicked() {
                                 self.queue.retain(|q| q.status != QStatus::Done);
                             }
                         }
@@ -1788,14 +1800,12 @@ impl PuirkleApp {
             ui.add_space(10.0);
             ui.vertical_centered(|ui| {
                 let text = match tab {
-                    BottomTab::Queued => {
-                        "Nothing in the queue. Double-click a file, drag files between the two sides, \
-                         or drop files from Explorer onto the window."
-                    }
-                    BottomTab::Failed => "No failed transfers.",
-                    BottomTab::Successful => "Finished transfers show up here.",
+                    BottomTab::Queued => tr("Nothing in the queue. Double-click a file, drag files between the two sides, \
+                         or drop files from Explorer onto the window."),
+                    BottomTab::Failed => tr("No failed transfers."),
+                    BottomTab::Successful => tr("Finished transfers show up here."),
                 };
-                ui.label(RichText::new(text).color(MUTED));
+                ui.label(RichText::new(text).color(muted()));
             });
             return;
         }
@@ -1814,7 +1824,7 @@ impl PuirkleApp {
                     ui.horizontal(|ui| {
                         let (arrow, col) = match q.direction {
                             Direction::Upload => ("⬆", ACCENT),
-                            Direction::Download => ("⬇", OK),
+                            Direction::Download => ("⬇", ok()),
                         };
                         ui.label(RichText::new(arrow).color(col).strong());
                         let icon = if q.is_dir { "📁" } else { "📄" };
@@ -1841,7 +1851,7 @@ impl PuirkleApp {
                             0.0
                         };
                         let (status_text, status_col) = match &q.status {
-                            QStatus::Queued => ("Waiting…".to_string(), MUTED),
+                            QStatus::Queued => ("Waiting…".to_string(), muted()),
                             QStatus::Running => {
                                 let eta = if speed > 0.0 && q.total > q.done {
                                     let secs = ((q.total - q.done) as f64 / speed) as u64;
@@ -1849,13 +1859,13 @@ impl PuirkleApp {
                                 } else {
                                     String::new()
                                 };
-                                (format!("{}/s{eta}", human_size(speed as u64)), WARN)
+                                (format!("{}/s{eta}", human_size(speed as u64)), warn())
                             }
-                            QStatus::Done if q.skipped > 0 && q.count == q.skipped => ("Skipped".to_string(), MUTED),
-                            QStatus::Done if q.skipped > 0 => (format!("✔ Done, {} skipped", q.skipped), OK),
-                            QStatus::Done => ("✔ Done".to_string(), OK),
-                            QStatus::Failed(_) => ("✖ Failed".to_string(), ERR),
-                            QStatus::Cancelled => ("Cancelled".to_string(), MUTED),
+                            QStatus::Done if q.skipped > 0 && q.count == q.skipped => ("Skipped".to_string(), muted()),
+                            QStatus::Done if q.skipped > 0 => (format!("✔ Done, {} skipped", q.skipped), ok()),
+                            QStatus::Done => ("✔ Done".to_string(), ok()),
+                            QStatus::Failed(_) => ("✖ Failed".to_string(), err()),
+                            QStatus::Cancelled => ("Cancelled".to_string(), muted()),
                         };
 
                         let bar_w = (ui.available_width() - 240.0).max(80.0);
@@ -1874,8 +1884,8 @@ impl PuirkleApp {
                         let bar = egui::ProgressBar::new(frac)
                             .desired_width(bar_w)
                             .fill(match q.status {
-                                QStatus::Failed(_) => ERR.linear_multiply(0.6),
-                                QStatus::Done => Color32::from_rgb(40, 140, 100),
+                                QStatus::Failed(_) => err().linear_multiply(0.6),
+                                QStatus::Done => done_color(),
                                 _ => ACCENT_DIM,
                             })
                             .text(bar_text);
@@ -1892,14 +1902,14 @@ impl PuirkleApp {
                             lbl.on_hover_text(e);
                         }
                         if q.is_active() {
-                            if ui.small_button("✖").on_hover_text("Cancel").clicked() {
+                            if ui.small_button(tr("✖")).on_hover_text(tr("Cancel")).clicked() {
                                 q.cancel.store(true, Ordering::SeqCst);
                             }
                         } else {
-                            if q.status != QStatus::Done && ui.small_button("⟳").on_hover_text("Retry").clicked() {
+                            if q.status != QStatus::Done && ui.small_button(tr("⟳")).on_hover_text(tr("Retry")).clicked() {
                                 retry = Some(q.id);
                             }
-                            if ui.small_button("🗙").on_hover_text("Remove from list").clicked() {
+                            if ui.small_button(tr("🗙")).on_hover_text(tr("Remove from list")).clicked() {
                                 remove = Some(q.id);
                             }
                         }
@@ -1923,7 +1933,7 @@ impl PuirkleApp {
             .show(ui, |ui| {
                 for l in &self.log {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(&l.time).monospace().color(MUTED));
+                        ui.label(RichText::new(&l.time).monospace().color(muted()));
                         ui.label(RichText::new(&l.text).color(log_color(l.kind)));
                     });
                 }
@@ -1943,12 +1953,12 @@ impl PuirkleApp {
         let stroke = if focused {
             Stroke::new(1.5_f32, ACCENT_DIM)
         } else {
-            Stroke::new(1.0_f32, Color32::from_gray(55))
+            Stroke::new(1.0_f32, grid_line())
         };
         egui::Frame::none()
             .stroke(stroke)
             .rounding(8.0)
-            .fill(Color32::from_rgb(26, 25, 36))
+            .fill(pane_bg())
             .inner_margin(8.0)
             .show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
@@ -1968,7 +1978,7 @@ impl PuirkleApp {
                     ui.label(RichText::new(format!("{icon}  {title}")).size(15.0).strong());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if side == Side::Local || connected {
-                            ui.label(RichText::new(self.pane(side).summary()).color(MUTED).small());
+                            ui.label(RichText::new(self.pane(side).summary()).color(muted()).small());
                         }
                         if side == Side::Remote && self.t.remote_loading {
                             ui.spinner();
@@ -1981,26 +1991,26 @@ impl PuirkleApp {
                 ui.add_enabled_ui(enabled, |ui| {
                     ui.horizontal(|ui| {
                         if ui
-                            .add_enabled(self.has_parent(side), egui::Button::new("⬆"))
-                            .on_hover_text("Up one folder (Backspace)")
+                            .add_enabled(self.has_parent(side), egui::Button::new(tr("⬆")))
+                            .on_hover_text(tr("Up one folder (Backspace)"))
                             .clicked()
                         {
                             action = Some(PaneAction::GoUp);
                         }
-                        if ui.button("🏠").on_hover_text("Home folder").clicked() {
+                        if ui.button(tr("🏠")).on_hover_text(tr("Home folder")).clicked() {
                             match side {
                                 Side::Local => nav_local = dirs::home_dir(),
                                 Side::Remote => nav_remote = self.t.remote_home.clone(),
                             }
                         }
-                        if ui.button("⟳").on_hover_text("Refresh (F5)").clicked() {
+                        if ui.button(tr("⟳")).on_hover_text(tr("Refresh (F5)")).clicked() {
                             action = Some(PaneAction::Refresh);
                         }
-                        if side == Side::Remote && ui.button("🔍").on_hover_text("Search files on the server").clicked() {
+                        if side == Side::Remote && ui.button(tr("🔍")).on_hover_text(tr("Search files on the server")).clicked() {
                             self.open_search();
                         }
                         if side == Side::Remote && self.t.sync.is_some() {
-                            ui.label(RichText::new("⇄").color(ACCENT)).on_hover_text("Synchronized browsing is on");
+                            ui.label(RichText::new(tr("⇄")).color(ACCENT)).on_hover_text(tr("Synchronized browsing is on"));
                         }
                         if side == Side::Local && self.drives.len() > 1 {
                             let cur = self.local_path.display().to_string();
@@ -2025,7 +2035,7 @@ impl PuirkleApp {
                         let r = ui.add(
                             egui::TextEdit::singleline(&mut pane.path_edit)
                                 .desired_width(f32::INFINITY)
-                                .hint_text("Type a path and press Enter"),
+                                .hint_text(tr("Type a path and press Enter")),
                         );
                         if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                             let p = pane.path_edit.trim().to_string();
@@ -2037,7 +2047,7 @@ impl PuirkleApp {
                     });
                     ui.add(
                         egui::TextEdit::singleline(&mut self.pane_mut(side).filter)
-                            .hint_text("🔍 Filter by name…")
+                            .hint_text(tr("🔍 Filter by name…"))
                             .desired_width(f32::INFINITY),
                     );
                 });
@@ -2046,7 +2056,7 @@ impl PuirkleApp {
                 if self.settings.show_trees && (side == Side::Local || connected) {
                     let tree_h = ((ui.available_height() - 52.0) * 0.28).clamp(50.0, 180.0);
                     egui::Frame::none()
-                        .fill(DEEP_BG)
+                        .fill(deep_bg())
                         .rounding(6.0)
                         .inner_margin(4.0)
                         .show(ui, |ui| {
@@ -2080,17 +2090,17 @@ impl PuirkleApp {
                     match self.t.conn {
                         ConnState::Connecting => {
                             child.spinner();
-                            child.label(RichText::new("Connecting…").color(WARN));
+                            child.label(RichText::new(tr("Connecting…")).color(warn()));
                         }
                         _ => {
-                            child.label(RichText::new("🌐").size(40.0).color(ACCENT_DIM));
-                            child.label(RichText::new("Not connected").size(16.0).strong());
+                            child.label(RichText::new(tr("🌐")).size(40.0).color(ACCENT_DIM));
+                            child.label(RichText::new(tr("Not connected")).size(16.0).strong());
                             child.label(
-                                RichText::new("Enter a host, user and password above, then click Connect.")
-                                    .color(MUTED),
+                                RichText::new(tr("Enter a host, user and password above, then click Connect."))
+                                    .color(muted()),
                             );
                             child.add_space(6.0);
-                            if child.button("📒 Open Site Manager").clicked() {
+                            if child.button(tr("📒 Open Site Manager")).clicked() {
                                 self.show_sites = true;
                             }
                         }
@@ -2122,13 +2132,13 @@ impl PuirkleApp {
                 ui.add_enabled_ui(enabled, |ui| {
                     ui.horizontal(|ui| {
                         let n = self.pane(side).sel.len();
-                        if ui.button("📁 New folder").clicked() {
+                        if ui.button(tr("📁 New folder")).clicked() {
                             action = Some(PaneAction::NewFolder);
                         }
-                        if ui.add_enabled(n == 1, egui::Button::new("✏ Rename")).clicked() {
+                        if ui.add_enabled(n == 1, egui::Button::new(tr("✏ Rename"))).clicked() {
                             action = Some(PaneAction::Rename);
                         }
-                        if ui.add_enabled(n > 0, egui::Button::new("🗑 Delete")).clicked() {
+                        if ui.add_enabled(n > 0, egui::Button::new(tr("🗑 Delete"))).clicked() {
                             action = Some(PaneAction::Delete);
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2186,7 +2196,7 @@ impl PuirkleApp {
         let waiting = self.asks.len();
         let Some(ask) = self.asks.front_mut() else { return };
         let mut answer: Option<Option<ExistsAction>> = None;
-        egui::Window::new("Target file already exists")
+        egui::Window::new(tr("Target file already exists"))
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
@@ -2197,21 +2207,21 @@ impl PuirkleApp {
                     Direction::Upload => ("on the server", "Your file"),
                 };
                 if waiting > 1 {
-                    ui.label(RichText::new(format!("{} questions waiting", waiting)).small().color(MUTED));
+                    ui.label(RichText::new(format!("{} questions waiting", waiting)).small().color(muted()));
                 }
                 ui.label(format!("This file already exists {where_}:"));
                 ui.label(RichText::new(&ask.target).strong());
                 ui.add_space(6.0);
                 egui::Grid::new("ask_sizes").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
-                    ui.label(RichText::new(src).color(MUTED));
+                    ui.label(RichText::new(src).color(muted()));
                     ui.label(human_size(ask.source_size));
                     ui.end_row();
-                    ui.label(RichText::new("Existing file").color(MUTED));
+                    ui.label(RichText::new(tr("Existing file")).color(muted()));
                     ui.label(human_size(ask.target_size));
                     ui.end_row();
                 });
                 ui.add_space(6.0);
-                ui.label("What should happen?");
+                ui.label(tr("What should happen?"));
                 for a in [
                     ExistsAction::Overwrite,
                     ExistsAction::OverwriteIfDifferent,
@@ -2221,13 +2231,13 @@ impl PuirkleApp {
                     ui.radio_value(&mut ask.action, a, a.label());
                 }
                 ui.add_space(4.0);
-                ui.checkbox(&mut ask.always, "Always use this action");
+                ui.checkbox(&mut ask.always, tr("Always use this action"));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.add(accent_button("OK")).clicked() {
+                    if ui.add(accent_button(tr("OK"))).clicked() {
                         answer = Some(Some(ask.action));
                     }
-                    if ui.button("Cancel transfer").clicked() {
+                    if ui.button(tr("Cancel transfer")).clicked() {
                         answer = Some(None);
                     }
                 });
@@ -2304,7 +2314,7 @@ impl PuirkleApp {
                 let enter = ui.input(|i| i.key_pressed(Key::Enter));
                 match &mut dialog {
                     Dialog::NewFolder { name, .. } => {
-                        ui.label("Folder name:");
+                        ui.label(tr("Folder name:"));
                         let r = ui.add(egui::TextEdit::singleline(name).desired_width(300.0));
                         r.request_focus();
                         if enter {
@@ -2333,9 +2343,9 @@ impl PuirkleApp {
                         }
                         ui.add_space(6.0);
                         egui::Grid::new("chmod").num_columns(4).spacing([18.0, 6.0]).show(ui, |ui| {
-                            ui.label("");
+                            ui.label(tr(""));
                             for h in ["Read", "Write", "Run / open"] {
-                                ui.label(RichText::new(h).color(MUTED));
+                                ui.label(RichText::new(h).color(muted()));
                             }
                             ui.end_row();
                             for (who, shift) in [("Owner", 6u32), ("Group", 3), ("Everyone", 0)] {
@@ -2343,7 +2353,7 @@ impl PuirkleApp {
                                 for bit in [4u32, 2, 1] {
                                     let mask = bit << shift;
                                     let mut on = *mode & mask != 0;
-                                    if ui.checkbox(&mut on, "").changed() {
+                                    if ui.checkbox(&mut on, tr("")).changed() {
                                         *mode = if on { *mode | mask } else { *mode & !mask };
                                         *text = format!("{:03o}", *mode);
                                     }
@@ -2352,43 +2362,43 @@ impl PuirkleApp {
                             }
                         });
                         ui.horizontal(|ui| {
-                            ui.label("Number:");
+                            ui.label(tr("Number:"));
                             if ui.add(egui::TextEdit::singleline(text).desired_width(50.0)).changed() {
                                 if let Ok(m) = u32::from_str_radix(text.trim(), 8) {
                                     *mode = m & 0o7777;
                                 }
                             }
-                            ui.label(RichText::new(perms_text(*mode)).monospace().color(MUTED));
+                            ui.label(RichText::new(perms_text(*mode)).monospace().color(muted()));
                         });
                         if items.iter().any(|(_, d)| *d) {
-                            ui.checkbox(recursive, "Also change everything inside the folders");
+                            ui.checkbox(recursive, tr("Also change everything inside the folders"));
                         }
                     }
                     Dialog::About => {
-                        ui.label(RichText::new("PuirkleFTP").size(20.0).strong().color(ACCENT));
+                        ui.label(RichText::new(tr("PuirkleFTP")).size(20.0).strong().color(ACCENT));
                         ui.label(format!("Version {}", crate::update::VERSION));
-                        ui.label("A simple FTP, FTPS and SFTP client.");
-                        ui.label(RichText::new(format!("github.com/{}", crate::update::REPO)).color(MUTED));
+                        ui.label(tr("A simple FTP, FTPS and SFTP client."));
+                        ui.label(RichText::new(format!("github.com/{}", crate::update::REPO)).color(muted()));
                     }
                     Dialog::Delete { side, items } => {
                         ui.label(format!("Delete {} item(s)?", items.len()));
                         ui.add_space(4.0);
                         for (name, is_dir) in items.iter().take(8) {
                             let icon = if *is_dir { "📁" } else { "📄" };
-                            ui.label(RichText::new(format!("  {icon} {name}")).color(MUTED));
+                            ui.label(RichText::new(format!("  {icon} {name}")).color(muted()));
                         }
                         if items.len() > 8 {
-                            ui.label(RichText::new(format!("  …and {} more", items.len() - 8)).color(MUTED));
+                            ui.label(RichText::new(format!("  …and {} more", items.len() - 8)).color(muted()));
                         }
                         ui.add_space(4.0);
                         match side {
                             Side::Local => {
-                                ui.label("They will be moved to the Recycle Bin.");
+                                ui.label(tr("They will be moved to the Recycle Bin."));
                             }
                             Side::Remote => {
                                 ui.label(
-                                    RichText::new("This permanently deletes them from the server (folders include everything inside).")
-                                        .color(WARN),
+                                    RichText::new(tr("This permanently deletes them from the server (folders include everything inside)."))
+                                        .color(warn()),
                                 );
                             }
                         }
@@ -2410,7 +2420,7 @@ impl PuirkleApp {
                     {
                         result = Some(true);
                     }
-                    if !matches!(dialog, Dialog::About) && ui.button(if matches!(dialog, Dialog::Reupload { .. }) { "No" } else { "Cancel" }).clicked() {
+                    if !matches!(dialog, Dialog::About) && ui.button(tr(if matches!(dialog, Dialog::Reupload { .. }) { "No" } else { "Cancel" })).clicked() {
                         result = Some(false);
                     }
                 });
@@ -2445,8 +2455,9 @@ impl PuirkleApp {
         let mut delete = false;
         let mut save = false;
         let mut connect = false;
+        let mut import_fz = false;
 
-        egui::Window::new("📒 Site Manager")
+        egui::Window::new(tr("📒 Site Manager"))
             .open(&mut open)
             .collapsible(false)
             .default_width(640.0)
@@ -2454,9 +2465,9 @@ impl PuirkleApp {
                 ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
                         ui.set_width(190.0);
-                        ui.label(RichText::new("Saved servers").strong());
+                        ui.label(RichText::new(tr("Saved servers")).strong());
                         egui::Frame::none()
-                            .fill(Color32::from_rgb(20, 19, 28))
+                            .fill(deep_bg())
                             .rounding(6.0)
                             .inner_margin(6.0)
                             .show(ui, |ui| {
@@ -2466,7 +2477,7 @@ impl PuirkleApp {
                                     .auto_shrink([false, false])
                                     .show(ui, |ui| {
                                         if self.sites.is_empty() {
-                                            ui.label(RichText::new("No saved servers yet.\nClick ➕ New.").color(MUTED));
+                                            ui.label(RichText::new(tr("No saved servers yet.\nClick ➕ New.")).color(muted()));
                                         }
                                         for (i, s) in self.sites.iter().enumerate() {
                                             if ui
@@ -2479,19 +2490,26 @@ impl PuirkleApp {
                                     });
                             });
                         ui.horizontal(|ui| {
-                            if ui.button("➕ New").clicked() {
+                            if ui.button(tr("➕ New")).clicked() {
                                 new_site = true;
                             }
-                            if ui.add_enabled(self.site_sel.is_some(), egui::Button::new("🗑 Delete")).clicked() {
+                            if ui.add_enabled(self.site_sel.is_some(), egui::Button::new(tr("🗑 Delete"))).clicked() {
                                 delete = true;
                             }
                         });
                         if ui
-                            .button("Copy from quick connect")
-                            .on_hover_text("Start a new site from what is typed in the top bar")
+                            .button(tr("Copy from quick connect"))
+                            .on_hover_text(tr("Start a new site from what is typed in the top bar"))
                             .clicked()
                         {
                             from_quick = true;
+                        }
+                        if ui
+                            .button(tr("Import from FileZilla…"))
+                            .on_hover_text(tr("Copy the servers saved in FileZilla's Site Manager"))
+                            .clicked()
+                        {
+                            import_fz = true;
                         }
                     });
                     ui.separator();
@@ -2501,10 +2519,10 @@ impl PuirkleApp {
                             .num_columns(2)
                             .spacing([10.0, 8.0])
                             .show(ui, |ui| {
-                                ui.label("Name");
-                                ui.add(egui::TextEdit::singleline(&mut s.name).hint_text("My website").desired_width(260.0));
+                                ui.label(tr("Name"));
+                                ui.add(egui::TextEdit::singleline(&mut s.name).hint_text(tr("My website")).desired_width(260.0));
                                 ui.end_row();
-                                ui.label("Protocol");
+                                ui.label(tr("Protocol"));
                                 let before = s.protocol;
                                 egui::ComboBox::from_id_salt("site_proto")
                                     .selected_text(s.protocol.label())
@@ -2518,31 +2536,31 @@ impl PuirkleApp {
                                     s.port = s.protocol.default_port();
                                 }
                                 ui.end_row();
-                                ui.label("Host");
-                                ui.add(egui::TextEdit::singleline(&mut s.host).hint_text("ftp.example.com").desired_width(260.0));
+                                ui.label(tr("Host"));
+                                ui.add(egui::TextEdit::singleline(&mut s.host).hint_text(tr("ftp.example.com")).desired_width(260.0));
                                 ui.end_row();
-                                ui.label("Port");
+                                ui.label(tr("Port"));
                                 ui.add(egui::DragValue::new(&mut s.port).range(1..=65535));
                                 ui.end_row();
-                                ui.label("User");
-                                ui.add(egui::TextEdit::singleline(&mut s.user).hint_text("anonymous").desired_width(260.0));
+                                ui.label(tr("User"));
+                                ui.add(egui::TextEdit::singleline(&mut s.user).hint_text(tr("anonymous")).desired_width(260.0));
                                 ui.end_row();
-                                ui.label("Password");
+                                ui.label(tr("Password"));
                                 ui.add(egui::TextEdit::singleline(&mut s.password).password(true).desired_width(260.0));
                                 ui.end_row();
-                                ui.label("");
-                                ui.checkbox(&mut s.save_password, "Remember password")
-                                    .on_hover_text("Stored unencrypted in your user profile");
+                                ui.label(tr(""));
+                                ui.checkbox(&mut s.save_password, tr("Remember password"))
+                                    .on_hover_text(tr("Saved encrypted, readable only by your Windows account"));
                                 ui.end_row();
                                 if s.protocol == Protocol::Sftp {
-                                    ui.label("Key file");
+                                    ui.label(tr("Key file"));
                                     ui.horizontal(|ui| {
                                         ui.add(
                                             egui::TextEdit::singleline(&mut s.key_file)
-                                                .hint_text("(optional) private key, e.g. id_ed25519")
+                                                .hint_text(tr("(optional) private key, e.g. id_ed25519"))
                                                 .desired_width(200.0),
                                         );
-                                        if ui.button("Browse…").clicked() {
+                                        if ui.button(tr("Browse…")).clicked() {
                                             let mut dlg = rfd::FileDialog::new().set_title("Choose your SSH private key");
                                             if let Some(ssh) = dirs::home_dir().map(|h| h.join(".ssh")).filter(|p| p.is_dir()) {
                                                 dlg = dlg.set_directory(ssh);
@@ -2555,34 +2573,34 @@ impl PuirkleApp {
                                     ui.end_row();
                                 }
                                 if s.protocol != Protocol::Sftp {
-                                    ui.label("Transfer mode");
+                                    ui.label(tr("Transfer mode"));
                                     ui.horizontal(|ui| {
-                                        ui.radio_value(&mut s.active_mode, false, "Passive (recommended)");
-                                        ui.radio_value(&mut s.active_mode, true, "Active")
-                                            .on_hover_text("The server connects back to this PC. Only use it if passive mode does not work.");
+                                        ui.radio_value(&mut s.active_mode, false, tr("Passive (recommended)"));
+                                        ui.radio_value(&mut s.active_mode, true, tr("Active"))
+                                            .on_hover_text(tr("The server connects back to this PC. Only use it if passive mode does not work."));
                                     });
                                     ui.end_row();
                                 }
-                                ui.label("Server folder");
-                                ui.add(egui::TextEdit::singleline(&mut s.remote_dir).hint_text("(default)").desired_width(260.0));
+                                ui.label(tr("Server folder"));
+                                ui.add(egui::TextEdit::singleline(&mut s.remote_dir).hint_text(tr("(default)")).desired_width(260.0));
                                 ui.end_row();
-                                ui.label("Local folder");
-                                ui.add(egui::TextEdit::singleline(&mut s.local_dir).hint_text("(keep current)").desired_width(260.0));
+                                ui.label(tr("Local folder"));
+                                ui.add(egui::TextEdit::singleline(&mut s.local_dir).hint_text(tr("(keep current)")).desired_width(260.0));
                                 ui.end_row();
                             });
                         if self.site_edit.save_password {
                             ui.label(
-                                RichText::new("⚠ Remembered passwords are saved as plain text on this PC.")
+                                RichText::new(tr("Remembered passwords are encrypted for your Windows account."))
                                     .small()
-                                    .color(WARN),
+                                    .color(muted()),
                             );
                         }
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
-                            if ui.button("💾 Save").clicked() {
+                            if ui.button(tr("💾 Save")).clicked() {
                                 save = true;
                             }
-                            if ui.add(accent_button("⚡ Connect")).clicked() {
+                            if ui.add(accent_button(tr("⚡ Connect"))).clicked() {
                                 connect = true;
                             }
                         });
@@ -2605,6 +2623,9 @@ impl PuirkleApp {
             s.normalize();
             s.name = s.host.clone();
             self.site_edit = s;
+        }
+        if import_fz {
+            self.import_filezilla();
         }
         if delete {
             if let Some(i) = self.site_sel.take() {
@@ -2643,6 +2664,48 @@ impl PuirkleApp {
         }
     }
 
+    /// Add FileZilla's saved servers (its own file if found, otherwise one the user picks).
+    /// Servers that are already saved here (same host, port, user and protocol) are skipped.
+    fn import_filezilla(&mut self) {
+        let file = crate::fzimport::default_file().or_else(|| {
+            rfd::FileDialog::new()
+                .set_title("FileZilla's Site Manager file (sitemanager.xml, or an exported .xml)")
+                .add_filter("FileZilla sites", &["xml"])
+                .pick_file()
+        });
+        let Some(file) = file else { return };
+        let text = match std::fs::read_to_string(&file) {
+            Ok(t) => t,
+            Err(e) => return self.log(LogKind::Err, format!("Could not read {}: {e}", file.display())),
+        };
+        let r = match crate::fzimport::import(&text) {
+            Ok(r) => r,
+            Err(e) => return self.log(LogKind::Err, e),
+        };
+        let same = |a: &Site, b: &Site| {
+            a.host.eq_ignore_ascii_case(&b.host) && a.port == b.port && a.user == b.user && a.protocol == b.protocol
+        };
+        let mut added = 0;
+        for s in r.sites {
+            if !self.sites.iter().any(|x| same(x, &s)) {
+                self.sites.push(s);
+                added += 1;
+            }
+        }
+        self.persist_sites();
+        let mut msg = format!("Imported {added} server(s) from FileZilla ({}).", file.display());
+        if r.locked_passwords > 0 {
+            msg += &format!(
+                " {} password(s) are protected by FileZilla's master password and were not copied; type them in once.",
+                r.locked_passwords
+            );
+        }
+        if r.skipped > 0 {
+            msg += &format!(" {} server(s) use a protocol PuirkleFTP doesn't support and were skipped.", r.skipped);
+        }
+        self.log(LogKind::Ok, msg);
+    }
+
     fn persist_sites(&mut self) {
         if let Err(e) = sites::save(&self.sites) {
             self.log(LogKind::Err, format!("Could not save sites: {e}"));
@@ -2659,9 +2722,9 @@ impl PuirkleApp {
             for i in 0..self.tabs.len() {
                 let t = if i == self.cur { &self.t } else { self.tabs[i].as_ref().expect("tab") };
                 let dot = match t.conn {
-                    ConnState::Connected => OK,
-                    ConnState::Connecting => WARN,
-                    ConnState::Disconnected => MUTED,
+                    ConnState::Connected => ok(),
+                    ConnState::Connecting => warn(),
+                    ConnState::Disconnected => muted(),
                 };
                 let busy = self.queue.iter().filter(|q| q.tab == t.id && q.is_active()).count();
                 let mut label = format!("🌐 {}", t.title());
@@ -2670,22 +2733,22 @@ impl PuirkleApp {
                 }
                 let selected = i == self.cur;
                 egui::Frame::none()
-                    .fill(if selected { Color32::from_rgb(44, 40, 64) } else { Color32::from_rgb(28, 26, 40) })
+                    .fill(tab_bg(selected))
                     .rounding(egui::Rounding { nw: 6.0, ne: 6.0, sw: 0.0, se: 0.0 })
                     .inner_margin(egui::Margin::symmetric(8.0, 3.0))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            let text = RichText::new(label).color(if selected { Color32::WHITE } else { dot });
+                            let text = RichText::new(label).color(if selected { strong_text() } else { dot });
                             if ui.add(egui::Label::new(text).sense(Sense::click())).clicked() {
                                 pick = Some(i);
                             }
-                            if self.tabs.len() > 1 && ui.small_button("✖").on_hover_text("Close tab").clicked() {
+                            if self.tabs.len() > 1 && ui.small_button(tr("✖")).on_hover_text(tr("Close tab")).clicked() {
                                 close = Some(i);
                             }
                         });
                     });
             }
-            if ui.button("➕").on_hover_text("New tab: connect to another server (Ctrl+T)").clicked() {
+            if ui.button(tr("➕")).on_hover_text(tr("New tab: connect to another server (Ctrl+T)")).clicked() {
                 add = true;
             }
         });
@@ -2729,49 +2792,49 @@ impl PuirkleApp {
         let mut start = false;
         let mut goto: Option<String> = None;
         let mut download: Vec<(String, FileEntry)> = Vec::new();
-        egui::Window::new("🔍 Search files on the server")
+        egui::Window::new(tr("🔍 Search files on the server"))
             .open(&mut open)
             .default_width(640.0)
             .default_height(380.0)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label("Name");
+                    ui.label(tr("Name"));
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut st.pattern)
-                            .hint_text("e.g. report  or  *.jpg")
+                            .hint_text(tr("e.g. report  or  *.jpg"))
                             .desired_width(220.0),
                     );
                     if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                         start = true;
                     }
-                    ui.label("in");
+                    ui.label(tr("in"));
                     ui.add_enabled(!st.running, egui::TextEdit::singleline(&mut st.root).desired_width(200.0));
                     if st.running {
                         ui.spinner();
-                        if ui.button("Stop").clicked() {
+                        if ui.button(tr("Stop")).clicked() {
                             st.cancel.store(true, Ordering::SeqCst);
                         }
-                    } else if ui.add(accent_button("Search")).clicked() {
+                    } else if ui.add(accent_button(tr("Search"))).clicked() {
                         start = true;
                     }
                 });
                 ui.label(
-                    RichText::new("Searches every folder below the start folder. Use * and ? as wildcards.")
+                    RichText::new(tr("Searches every folder below the start folder. Use * and ? as wildcards."))
                         .small()
-                        .color(MUTED),
+                        .color(muted()),
                 );
                 ui.separator();
                 if st.results.is_empty() {
-                    let text = if st.running { "Searching…" } else { "No results yet." };
-                    ui.label(RichText::new(text).color(MUTED));
+                    let text = tr(if st.running { "Searching…" } else { "No results yet." });
+                    ui.label(RichText::new(text).color(muted()));
                 } else {
                     ui.horizontal(|ui| {
                         ui.label(format!("{} found", st.results.len()));
                         if !st.running && st.searched > 0 {
-                            ui.label(RichText::new(format!("in {} folder(s)", st.searched)).color(MUTED));
+                            ui.label(RichText::new(format!("in {} folder(s)", st.searched)).color(muted()));
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.button("⬇ Download all").on_hover_text("Into the folder open on this computer").clicked() {
+                            if ui.button(tr("⬇ Download all")).on_hover_text(tr("Into the folder open on this computer")).clicked() {
                                 download = st.results.clone();
                             }
                         });
@@ -2787,12 +2850,12 @@ impl PuirkleApp {
                                 .on_hover_text(path.as_str());
                                 ui.add_sized(
                                     [70.0, 18.0],
-                                    egui::Label::new(RichText::new(if e.is_dir { String::new() } else { human_size(e.size) }).color(MUTED)),
+                                    egui::Label::new(RichText::new(if e.is_dir { String::new() } else { human_size(e.size) }).color(muted())),
                                 );
-                                if ui.small_button("📂 Show").on_hover_text("Open its folder").clicked() {
+                                if ui.small_button(tr("📂 Show")).on_hover_text(tr("Open its folder")).clicked() {
                                     goto = Some(if e.is_dir { path.clone() } else { ftp::parent_remote(path).unwrap_or_else(|| "/".into()) });
                                 }
-                                if ui.small_button("⬇").on_hover_text("Download").clicked() {
+                                if ui.small_button(tr("⬇")).on_hover_text(tr("Download")).clicked() {
                                     download.push((path.clone(), e.clone()));
                                 }
                             });
@@ -2832,40 +2895,40 @@ impl PuirkleApp {
         let mut open = true;
         let mut save = false;
         let mut cancel = false;
-        egui::Window::new("⚙ Options")
+        egui::Window::new(tr("⚙ Options"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .default_width(460.0)
             .show(ctx, |ui| {
-                ui.label(RichText::new("Transfers").strong());
+                ui.label(RichText::new(tr("Transfers")).strong());
                 egui::Grid::new("opt_xfer").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-                    ui.label("Files at the same time");
+                    ui.label(tr("Files at the same time"));
                     ui.add(egui::Slider::new(&mut o.parallel, 1..=10))
-                        .on_hover_text("Per server tab. Each one uses its own connection; some servers limit how many you may open.");
+                        .on_hover_text(tr("Per server tab. Each one uses its own connection; some servers limit how many you may open."));
                     ui.end_row();
-                    ui.label("Download speed limit");
+                    ui.label(tr("Download speed limit"));
                     ui.horizontal(|ui| {
                         ui.add(egui::DragValue::new(&mut o.limit_down_kb).range(0..=10_000_000).suffix(" KB/s"));
-                        ui.label(RichText::new("0 = no limit").small().color(MUTED));
+                        ui.label(RichText::new(tr("0 = no limit")).small().color(muted()));
                     });
                     ui.end_row();
-                    ui.label("Upload speed limit");
+                    ui.label(tr("Upload speed limit"));
                     ui.horizontal(|ui| {
                         ui.add(egui::DragValue::new(&mut o.limit_up_kb).range(0..=10_000_000).suffix(" KB/s"));
-                        ui.label(RichText::new("0 = no limit").small().color(MUTED));
+                        ui.label(RichText::new(tr("0 = no limit")).small().color(muted()));
                     });
                     ui.end_row();
-                    ui.label("");
-                    ui.checkbox(&mut o.preserve_times, "Keep the original \"modified\" date of copied files")
-                        .on_hover_text("Uploads need a server that supports MFMT (most do) or SFTP.");
+                    ui.label(tr(""));
+                    ui.checkbox(&mut o.preserve_times, tr("Keep the original \"modified\" date of copied files"))
+                        .on_hover_text(tr("Uploads need a server that supports MFMT (most do) or SFTP."));
                     ui.end_row();
                 });
                 ui.add_space(8.0);
                 ui.separator();
-                ui.label(RichText::new("Proxy").strong());
+                ui.label(RichText::new(tr("Proxy")).strong());
                 egui::Grid::new("opt_proxy").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-                    ui.label("Type");
+                    ui.label(tr("Type"));
                     egui::ComboBox::from_id_salt("proxy_kind")
                         .selected_text(o.proxy.kind.label())
                         .show_ui(ui, |ui| {
@@ -2875,35 +2938,53 @@ impl PuirkleApp {
                         });
                     ui.end_row();
                     let on = o.proxy.kind != ProxyKind::None;
-                    ui.label("Proxy server");
+                    ui.label(tr("Proxy server"));
                     ui.add_enabled_ui(on, |ui| {
                         ui.horizontal(|ui| {
-                            ui.add(egui::TextEdit::singleline(&mut o.proxy.host).hint_text("proxy.example.com").desired_width(200.0));
-                            ui.label("Port");
+                            ui.add(egui::TextEdit::singleline(&mut o.proxy.host).hint_text(tr("proxy.example.com")).desired_width(200.0));
+                            ui.label(tr("Port"));
                             ui.add(egui::DragValue::new(&mut o.proxy.port).range(1..=65535));
                         });
                     });
                     ui.end_row();
-                    ui.label("User (optional)");
+                    ui.label(tr("User (optional)"));
                     ui.add_enabled(on, egui::TextEdit::singleline(&mut o.proxy.user).desired_width(200.0));
                     ui.end_row();
-                    ui.label("Password");
+                    ui.label(tr("Password"));
                     ui.add_enabled(on, egui::TextEdit::singleline(&mut o.proxy.password).password(true).desired_width(200.0));
                     ui.end_row();
                 });
                 if o.proxy.kind != ProxyKind::None {
                     ui.label(
-                        RichText::new("All connections go through the proxy. FTP uses passive mode through a proxy. The proxy password is saved as plain text.")
+                        RichText::new(tr("All connections go through the proxy. FTP uses passive mode through a proxy. The proxy password is saved encrypted."))
                             .small()
-                            .color(MUTED),
+                            .color(muted()),
                     );
                 }
+                ui.add_space(8.0);
+                ui.separator();
+                ui.label(RichText::new(tr("Appearance")).strong());
+                egui::Grid::new("opt_look").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                    ui.label(tr("Theme"));
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut o.light_theme, false, tr("Dark"));
+                        ui.radio_value(&mut o.light_theme, true, tr("Light"));
+                    });
+                    ui.end_row();
+                    ui.label(tr("Language"));
+                    egui::ComboBox::from_id_salt("language").selected_text(o.language.label()).show_ui(ui, |ui| {
+                        for l in crate::i18n::Lang::ALL {
+                            ui.selectable_value(&mut o.language, l, l.label());
+                        }
+                    });
+                    ui.end_row();
+                });
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.add(accent_button("Save")).clicked() {
+                    if ui.add(accent_button(tr("Save"))).clicked() {
                         save = true;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(tr("Cancel")).clicked() {
                         cancel = true;
                     }
                 });
@@ -2913,6 +2994,7 @@ impl PuirkleApp {
                 let proxy_changed = o.proxy != self.settings.proxy;
                 self.settings = o;
                 self.apply_settings();
+                apply_theme(ctx, self.settings.light_theme);
                 self.save_settings();
                 self.log(LogKind::Ok, "Options saved.");
                 if proxy_changed {
@@ -2988,7 +3070,7 @@ impl eframe::App for PuirkleApp {
         self.status_bar(ctx);
         self.bottom_panel(ctx);
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(Color32::from_rgb(19, 18, 26)).inner_margin(8.0))
+            .frame(egui::Frame::none().fill(central_bg()).inner_margin(8.0))
             .show(ctx, |ui| {
                 if self.tabs.len() > 1 {
                     self.tab_bar(ui);
@@ -3003,6 +3085,11 @@ impl eframe::App for PuirkleApp {
         self.sites_ui(ctx);
         self.search_ui(ctx);
         self.options_ui(ctx);
+        let mut sync_msgs = self.sync_jobs.ui(ctx, &self.sites);
+        sync_msgs.extend(self.sync_jobs.tick(ctx, &self.sites));
+        for (ok, m) in sync_msgs {
+            self.log(if ok { LogKind::Ok } else { LogKind::Err }, m);
+        }
         self.ask_ui(ctx);
         self.dialog_ui(ctx);
         self.drag_ghost(ctx);
@@ -3075,7 +3162,7 @@ fn file_table(
                     };
                     if ui
                         .add(egui::Button::new(RichText::new(format!("{label}{arrow}")).strong()).frame(false))
-                        .on_hover_text("Click to sort")
+                        .on_hover_text(tr("Click to sort"))
                         .clicked()
                     {
                         sort_click = Some(key);
@@ -3088,7 +3175,7 @@ fn file_table(
                 let r = row.index();
                 if has_parent && r == 0 {
                     row.col(|ui| {
-                        ui.label(RichText::new("📁  ..").color(DIR_COLOR));
+                        ui.label(RichText::new(tr("📁  ..")).color(dir_color()));
                     });
                     row.col(|_| {});
                     row.col(|_| {});
@@ -3098,7 +3185,7 @@ fn file_table(
                             action = Some(PaneAction::GoUp);
                         }
                     }
-                    resp.on_hover_text("Parent folder");
+                    resp.on_hover_text(tr("Parent folder"));
                     return;
                 }
                 let pos = r - offset;
@@ -3110,11 +3197,11 @@ fn file_table(
                 let mark = marks.get(idx).copied().flatten();
                 row.set_selected(pane.sel.contains(&idx));
                 row.col(|ui| {
-                    let color = if is_dir { DIR_COLOR } else { ui.visuals().text_color() };
+                    let color = if is_dir { dir_color() } else { ui.visuals().text_color() };
                     ui.label(RichText::new(icon).color(color));
                     let color = match mark {
                         Some(c) => c,
-                        None if is_dir => Color32::from_rgb(240, 236, 255),
+                        None if is_dir => file_dir_text(),
                         None => ui.visuals().text_color(),
                     };
                     ui.add(egui::Label::new(RichText::new(&name).color(color)).wrap_mode(TextWrapMode::Truncate));
@@ -3127,7 +3214,7 @@ fn file_table(
                     });
                 });
                 row.col(|ui| {
-                    ui.label(RichText::new(format_time(modified)).color(MUTED));
+                    ui.label(RichText::new(format_time(modified)).color(muted()));
                 });
 
                 let resp = row.response();
@@ -3174,7 +3261,7 @@ fn file_table(
                 }
                 let single = pane.sel.len() == 1;
                 resp.context_menu(|ui| {
-                    if is_dir && ui.button("📂  Open").clicked() {
+                    if is_dir && ui.button(tr("📂  Open")).clicked() {
                         action = Some(PaneAction::Open(idx));
                         ui.close_menu();
                     }
@@ -3193,24 +3280,24 @@ fn file_table(
                         ui.close_menu();
                     }
                     ui.separator();
-                    if ui.add_enabled(single, egui::Button::new("✏  Rename      F2")).clicked() {
+                    if ui.add_enabled(single, egui::Button::new(tr("✏  Rename      F2"))).clicked() {
                         action = Some(PaneAction::Rename);
                         ui.close_menu();
                     }
-                    if ui.button("🗑  Delete      Del").clicked() {
+                    if ui.button(tr("🗑  Delete      Del")).clicked() {
                         action = Some(PaneAction::Delete);
                         ui.close_menu();
                     }
-                    if side == Side::Remote && ui.button("🔒  File permissions…").clicked() {
+                    if side == Side::Remote && ui.button(tr("🔒  File permissions…")).clicked() {
                         action = Some(PaneAction::Chmod);
                         ui.close_menu();
                     }
                     ui.separator();
-                    if ui.button("📁  New folder").clicked() {
+                    if ui.button(tr("📁  New folder")).clicked() {
                         action = Some(PaneAction::NewFolder);
                         ui.close_menu();
                     }
-                    if ui.button("⟳  Refresh     F5").clicked() {
+                    if ui.button(tr("⟳  Refresh     F5")).clicked() {
                         action = Some(PaneAction::Refresh);
                         ui.close_menu();
                     }
@@ -3240,13 +3327,13 @@ fn compare_marks(this: &Pane, other: &Pane) -> Vec<Option<Color32>> {
     this.entries
         .iter()
         .map(|e| match others.get(e.name.as_str()) {
-            None => Some(WARN),
-            Some(o) if o.is_dir != e.is_dir => Some(WARN),
+            None => Some(warn()),
+            Some(o) if o.is_dir != e.is_dir => Some(warn()),
             Some(_) if e.is_dir => None,
-            Some(o) if o.size != e.size => Some(ERR),
+            Some(o) if o.size != e.size => Some(err()),
             Some(o) => match (e.modified, o.modified) {
                 // Allow a minute of slack: many servers list times without seconds.
-                (Some(a), Some(b)) if a > b + Duration::from_secs(60) => Some(OK),
+                (Some(a), Some(b)) if a > b + Duration::from_secs(60) => Some(ok()),
                 _ => None,
             },
         })
@@ -3263,9 +3350,9 @@ fn is_double_click(last: &mut Option<(usize, Instant)>, row: usize) -> bool {
 
 fn log_color(kind: LogKind) -> Color32 {
     match kind {
-        LogKind::Info => Color32::from_gray(200),
-        LogKind::Ok => OK,
-        LogKind::Err => ERR,
+        LogKind::Info => info_text(),
+        LogKind::Ok => ok(),
+        LogKind::Err => err(),
     }
 }
 
@@ -3280,7 +3367,7 @@ fn fmt_secs(s: u64) -> String {
 }
 
 fn tree_label(ui: &mut egui::Ui, label: &str, is_cur: bool, reveal: bool) -> egui::Response {
-    let text = RichText::new(format!("📁 {label}")).color(if is_cur { Color32::WHITE } else { DIR_COLOR });
+    let text = RichText::new(format!("📁 {label}")).color(if is_cur { strong_text() } else { dir_color() });
     let r = ui.selectable_label(is_cur, text);
     if is_cur && reveal {
         r.scroll_to_me(Some(Align::Center));
@@ -3316,7 +3403,7 @@ fn local_node(
                 .or_insert_with(|| local::subdirs(path))
                 .clone();
             if kids.is_empty() {
-                ui.label(RichText::new("(no folders)").small().color(MUTED));
+                ui.label(RichText::new(tr("(no folders)")).small().color(muted()));
             }
             for k in kids {
                 local_node(ui, cache, &path.join(&k), &k, current, reveal, nav);
@@ -3352,7 +3439,7 @@ fn remote_node(
         .body(|ui| match cache.get(path) {
             Some(kids) => {
                 if kids.is_empty() {
-                    ui.label(RichText::new("(no folders)").small().color(MUTED));
+                    ui.label(RichText::new(tr("(no folders)")).small().color(muted()));
                 }
                 for k in kids {
                     let child = ftp::join_remote(path, k);
@@ -3360,7 +3447,7 @@ fn remote_node(
                 }
             }
             None => {
-                ui.label(RichText::new("…").color(MUTED));
+                ui.label(RichText::new(tr("…")).color(muted()));
                 need.push(path.to_string());
             }
         });

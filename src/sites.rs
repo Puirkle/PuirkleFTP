@@ -13,10 +13,27 @@ pub fn load() -> Vec<Site> {
     let Some(path) = sites_file() else {
         return Vec::new();
     };
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    let Ok(text) = fs::read_to_string(path) else { return Vec::new() };
+    let sites: Vec<Site> = serde_json::from_str(&text).unwrap_or_default();
+    // Passwords saved as plain text by older versions: encrypt them now.
+    if has_plain_password(&text) {
+        let _ = save(&sites);
+    }
+    sites
+}
+
+/// True if a JSON file holds a "password" that is not encrypted yet.
+fn has_plain_password(json: &str) -> bool {
+    fn walk(v: &serde_json::Value) -> bool {
+        match v {
+            serde_json::Value::Object(m) => m.iter().any(|(k, v)| {
+                (k == "password" && v.as_str().is_some_and(|s| !s.is_empty() && !s.starts_with("dpapi:"))) || walk(v)
+            }),
+            serde_json::Value::Array(a) => a.iter().any(walk),
+            _ => false,
+        }
+    }
+    serde_json::from_str::<serde_json::Value>(json).is_ok_and(|v| walk(&v))
 }
 
 pub fn save(sites: &[Site]) -> Result<(), String> {
@@ -54,6 +71,8 @@ pub struct Settings {
     /// Give copied files the same "modified" date as the original.
     pub preserve_times: bool,
     pub proxy: crate::model::Proxy,
+    pub light_theme: bool,
+    pub language: crate::i18n::Lang,
 }
 
 impl Default for Settings {
@@ -68,6 +87,8 @@ impl Default for Settings {
             limit_up_kb: 0,
             preserve_times: true,
             proxy: crate::model::Proxy { port: 1080, ..Default::default() },
+            light_theme: false,
+            language: crate::i18n::Lang::default(),
         }
     }
 }
@@ -82,10 +103,12 @@ pub fn config_path(name: &str) -> Option<PathBuf> {
 }
 
 pub fn load_settings() -> Settings {
-    settings_file()
-        .and_then(|p| fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    let text = settings_file().and_then(|p| fs::read_to_string(p).ok());
+    let s: Settings = text.as_deref().and_then(|t| serde_json::from_str(t).ok()).unwrap_or_default();
+    if text.as_deref().is_some_and(has_plain_password) {
+        save_settings(&s); // encrypt a proxy password saved by an older version
+    }
+    s
 }
 
 pub fn save_settings(s: &Settings) {

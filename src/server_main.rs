@@ -4,6 +4,8 @@
 mod server;
 mod shortcut;
 mod start;
+mod i18n;
+mod i18n_th;
 mod theme;
 mod update;
 

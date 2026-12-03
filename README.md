@@ -45,7 +45,8 @@ still cannot open, a message says why. To force one renderer, set `PUIRKLE_RENDE
     with "always do this"
   - **View / Edit**: opens a server file in its usual program. When you save it, PuirkleFTP offers
     to upload it back.
-  - **Site Manager** for saved servers
+  - **Site Manager** for saved servers, with **Import from FileZilla…** (reads FileZilla's
+    `sitemanager.xml`, including saved passwords that are not protected by a FileZilla master password)
 - **Easy transfers**:
   - Double-click a file, or drag files between the two sides
   - Drop files from Explorer onto the window
@@ -71,11 +72,19 @@ still cannot open, a message says why. To force one renderer, set `PUIRKLE_RENDE
 - **Active or passive FTP**: set per site in the Site Manager. Passive is the default.
 - **Keep-alive**: idle connections are kept open, and are reopened quietly if the server closed them.
 - New folder, rename and delete on both sides. Files deleted on your computer go to the Recycle Bin.
+- **Folder sync** (*File → Folder sync…*): keep a folder on your computer and a folder on a saved
+  server the same, in either direction. Only new and changed files are copied. Optionally, files
+  removed from the source are deleted on the other side (downloaded files go to the Recycle Bin).
+  Run a job by hand, every N minutes while PuirkleFTP is open, or from **Windows Task Scheduler**
+  so it also runs when PuirkleFTP is closed (results go to `%APPDATA%\PuirkleFTP\sync.log`).
+- **Light or dark theme, English or Thai** (*File → Options → Appearance*). Both programs.
 - **Keyboard**: `Enter` opens, `Backspace` goes up, `F5` refreshes, `F2` renames, `Del` deletes, `Ctrl+A` selects all.
 
 Saved sites live in `%APPDATA%\PuirkleFTP\sites.json`, options in `settings.json`, and unfinished
-transfers in `queue.json`. Passwords are saved only if you tick *Remember password*, and then they
-are stored as plain text. A proxy password is stored the same way.
+transfers in `queue.json`, sync jobs in `sync_jobs.json`. Passwords are saved only if you tick
+*Remember password*, and then they are **encrypted** with Windows DPAPI, so only your Windows account
+on this PC can read them. The proxy password too. Passwords saved as plain text by older versions
+are encrypted the first time this version starts.
 
 ## The server
 
@@ -212,7 +221,8 @@ cargo test -- --ignored
 
 `PUIRKLE_TEST_PROTO` can be `ftp`, `ftps-insecure` or `sftp`. Use `ftp` if you leave it unset.
 The ignored tests also check parallel transfers, kept dates, permissions, search and speed limits.
-Set `PUIRKLE_TEST_ACTIVE=1` to use active FTP, or `PUIRKLE_TEST_PROXY=socks5:host:port` (or
+`cargo test sync_live -- --ignored` checks folder sync (upload, changed files only, deletes,
+download) and needs only an empty start folder. Set `PUIRKLE_TEST_ACTIVE=1` to use active FTP, or `PUIRKLE_TEST_PROXY=socks5:host:port` (or
 `http:host:port`) to go through a proxy.
 
 ## Project layout
@@ -227,6 +237,11 @@ Set `PUIRKLE_TEST_ACTIVE=1` to use active FTP, or `PUIRKLE_TEST_PROXY=socks5:hos
 | `src/local.rs` | Local folders and drives |
 | `src/model.rs` | Shared types (Site, FileEntry, Protocol, ExistsAction) |
 | `src/sites.rs` | Saved sites and preferences |
+| `src/secret.rs` | Encrypting saved passwords (Windows DPAPI) |
+| `src/fzimport.rs` | Import from FileZilla's Site Manager |
+| `src/syncjob.rs` | Folder sync jobs, their window, and Task Scheduler entries |
+| `src/i18n.rs`, `src/i18n_th.rs` | Translations (English, Thai) |
+| `build.rs` | Icons and file details (publisher, version) for the two programs |
 | `src/net.rs` | Proxy connections (SOCKS5 / HTTP CONNECT) |
 | `src/limit.rs` | Speed limits |
 | `src/update.rs` | Auto-update from GitHub releases (used by both programs) |

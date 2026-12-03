@@ -228,6 +228,9 @@ pub struct ServerConfig {
     pub acme_agreed: bool,
     /// ACME directory URL; empty = Let's Encrypt. (For testing against other ACME servers.)
     pub acme_directory: String,
+    /// Window look and language.
+    pub light_theme: bool,
+    pub language: crate::i18n::Lang,
 }
 
 impl ServerConfig {
@@ -277,6 +280,8 @@ impl Default for ServerConfig {
             acme_email: String::new(),
             acme_agreed: false,
             acme_directory: String::new(),
+            light_theme: false,
+            language: crate::i18n::Lang::default(),
         }
     }
 }

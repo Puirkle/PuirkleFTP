@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime};
 
-use eframe::egui::{self, Align, Color32, Layout, RichText, TextWrapMode};
+use eframe::egui::{self, Align, Layout, RichText, TextWrapMode};
 
 use super::config::{self, normalize_vpath, Group, Mount, ServerConfig, TlsMode, User};
 use super::ftpd::{self, LogEvent, LogKind, ServerHandle, SessionView};
@@ -18,6 +18,7 @@ const START_MENU_NAME: &str = "PuirkleFTP Server";
 use super::acme;
 use super::firewall::{self, FwState};
 use super::service::{self, SvcState};
+use crate::i18n::{tr, trf};
 use crate::theme::*;
 use crate::update::Updater;
 
@@ -121,24 +122,24 @@ fn speed_field(ui: &mut egui::Ui, value: &mut u64) {
 /// Table of folders (where they appear, the folder on this PC, and what is allowed).
 fn mounts_editor(ui: &mut egui::Ui, id: &str, mounts: &mut Vec<Mount>) {
     let mut remove = None;
-    egui::Frame::none().fill(PANE_BG).rounding(6.0).inner_margin(8.0).show(ui, |ui| {
+    egui::Frame::none().fill(pane_bg()).rounding(6.0).inner_margin(8.0).show(ui, |ui| {
         if mounts.is_empty() {
-            ui.label(RichText::new("No folders yet. Click ➕ Add folder.").color(MUTED));
+            ui.label(RichText::new(tr("No folders yet. Click ➕ Add folder.")).color(muted()));
         } else {
             egui::Grid::new(id).num_columns(6).spacing([10.0, 6.0]).show(ui, |ui| {
-                ui.label(RichText::new("Shown as").strong())
-                    .on_hover_text("Where the folder appears: \"/\" is the top level, \"/shared\" is a folder called shared.");
-                ui.label(RichText::new("Folder on this PC").strong());
-                ui.label(RichText::new("Download").strong()).on_hover_text("Download files and see folders");
-                ui.label(RichText::new("Upload").strong()).on_hover_text("Upload files, make folders, rename");
-                ui.label(RichText::new("Delete").strong()).on_hover_text("Delete and overwrite files");
-                ui.label("");
+                ui.label(RichText::new(tr("Shown as")).strong())
+                    .on_hover_text(tr("Where the folder appears: \"/\" is the top level, \"/shared\" is a folder called shared."));
+                ui.label(RichText::new(tr("Folder on this PC")).strong());
+                ui.label(RichText::new(tr("Download")).strong()).on_hover_text(tr("Download files and see folders"));
+                ui.label(RichText::new(tr("Upload")).strong()).on_hover_text(tr("Upload files, make folders, rename"));
+                ui.label(RichText::new(tr("Delete")).strong()).on_hover_text(tr("Delete and overwrite files"));
+                ui.label(tr(""));
                 ui.end_row();
                 for (i, m) in mounts.iter_mut().enumerate() {
-                    ui.add(egui::TextEdit::singleline(&mut m.virtual_path).hint_text("/").desired_width(110.0));
+                    ui.add(egui::TextEdit::singleline(&mut m.virtual_path).hint_text(tr("/")).desired_width(110.0));
                     ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut m.real_path).hint_text("C:\\Folder").desired_width(230.0));
-                        if ui.button("Browse…").clicked() {
+                        ui.add(egui::TextEdit::singleline(&mut m.real_path).hint_text(tr("C:\\Folder")).desired_width(230.0));
+                        if ui.button(tr("Browse…")).clicked() {
                             let mut d = rfd::FileDialog::new().set_title("Folder to share");
                             if !m.real_path.is_empty() {
                                 d = d.set_directory(&m.real_path);
@@ -148,17 +149,17 @@ fn mounts_editor(ui: &mut egui::Ui, id: &str, mounts: &mut Vec<Mount>) {
                             }
                         }
                     });
-                    ui.checkbox(&mut m.can_read, "");
-                    ui.checkbox(&mut m.can_write, "");
-                    ui.checkbox(&mut m.can_delete, "");
-                    if ui.small_button("🗑").on_hover_text("Remove this folder").clicked() {
+                    ui.checkbox(&mut m.can_read, tr(""));
+                    ui.checkbox(&mut m.can_write, tr(""));
+                    ui.checkbox(&mut m.can_delete, tr(""));
+                    if ui.small_button(tr("🗑")).on_hover_text(tr("Remove this folder")).clicked() {
                         remove = Some(i);
                     }
                     ui.end_row();
                 }
             });
         }
-        if ui.button("➕ Add folder").clicked() {
+        if ui.button(tr("➕ Add folder")).clicked() {
             let vp = if mounts.is_empty() { "/".to_string() } else { format!("/folder{}", mounts.len() + 1) };
             mounts.push(Mount { virtual_path: vp, can_delete: true, ..Mount::default() });
         }
@@ -170,19 +171,19 @@ fn mounts_editor(ui: &mut egui::Ui, id: &str, mounts: &mut Vec<Mount>) {
     for m in mounts.iter() {
         match normalize_vpath(&m.virtual_path) {
             None => {
-                ui.label(RichText::new(format!("⚠ \"{}\" is not a valid name (no .., \\ or :).", m.virtual_path)).color(WARN));
+                ui.label(RichText::new(format!("⚠ \"{}\" is not a valid name (no .., \\ or :).", m.virtual_path)).color(warn()));
             }
             Some(vp) => {
                 if seen.iter().any(|s| s.eq_ignore_ascii_case(&vp)) {
-                    ui.label(RichText::new(format!("⚠ Two folders are shown as \"{vp}\"; only the first is used.")).color(WARN));
+                    ui.label(RichText::new(format!("⚠ Two folders are shown as \"{vp}\"; only the first is used.")).color(warn()));
                 }
                 seen.push(vp);
             }
         }
         if m.real_path.trim().is_empty() {
-            ui.label(RichText::new("⚠ Pick a folder on this PC for every row.").color(WARN));
+            ui.label(RichText::new(tr("⚠ Pick a folder on this PC for every row.")).color(warn()));
         } else if !PathBuf::from(&m.real_path).is_dir() {
-            ui.label(RichText::new(format!("⚠ This folder does not exist: {}", m.real_path)).color(WARN));
+            ui.label(RichText::new(format!("⚠ This folder does not exist: {}", m.real_path)).color(warn()));
         }
     }
 }
@@ -206,9 +207,9 @@ fn ip_list_editor(ui: &mut egui::Ui, id: &str, list: &mut Vec<String>, new_entry
             ui.horizontal(|ui| {
                 ui.label(RichText::new(ip).monospace());
                 if IpRule::parse(ip).is_none() {
-                    ui.label(RichText::new("⚠ not valid, ignored").color(WARN));
+                    ui.label(RichText::new(tr("⚠ not valid, ignored")).color(warn()));
                 }
-                if ui.small_button("🗑").on_hover_text("Remove").clicked() {
+                if ui.small_button(tr("🗑")).on_hover_text(tr("Remove")).clicked() {
                     remove = Some(i);
                 }
             });
@@ -217,17 +218,17 @@ fn ip_list_editor(ui: &mut egui::Ui, id: &str, list: &mut Vec<String>, new_entry
             let edit = ui.add(
                 egui::TextEdit::singleline(new_entry)
                     .id_salt(id)
-                    .hint_text("e.g. 203.0.113.5 or 192.168.1.0/24")
+                    .hint_text(tr("e.g. 203.0.113.5 or 192.168.1.0/24"))
                     .desired_width(240.0),
             );
             let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             let ok = IpRule::parse(new_entry).is_some();
-            if (ui.add_enabled(ok, egui::Button::new("Add")).clicked() || (enter && ok)) && !list.contains(new_entry) {
+            if (ui.add_enabled(ok, egui::Button::new(tr("Add"))).clicked() || (enter && ok)) && !list.contains(new_entry) {
                 list.push(new_entry.trim().to_string());
                 new_entry.clear();
             }
             if !new_entry.trim().is_empty() && !ok {
-                ui.label(RichText::new("not a valid address or range").small().color(WARN));
+                ui.label(RichText::new(tr("not a valid address or range")).small().color(warn()));
             }
         });
     });
@@ -241,6 +242,8 @@ impl ServerApp {
         setup_style(&cc.egui_ctx);
         let (log_tx, log_rx) = channel();
         let config = ServerConfig::load();
+        crate::i18n::set(config.language);
+        apply_theme(&cc.egui_ctx, config.light_theme);
         let mut app = Self {
             draft: config.clone(),
             config,
@@ -402,11 +405,11 @@ impl ServerApp {
 
     fn lock_screen(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(Color32::from_rgb(19, 18, 26)).inner_margin(14.0))
+            .frame(egui::Frame::none().fill(central_bg()).inner_margin(14.0))
             .show(ctx, |ui| {
                 ui.add_space(ui.available_height() * 0.25);
                 ui.vertical_centered(|ui| {
-                    ui.label(RichText::new("PuirkleFTP Server is locked").size(22.0).strong());
+                    ui.label(RichText::new(tr("PuirkleFTP Server is locked")).size(22.0).strong());
                     ui.add_space(4.0);
                     let running = self.server.is_some() || self.service_active();
                     ui.label(
@@ -415,14 +418,14 @@ impl ServerApp {
                         } else {
                             "Enter the window password to open the server window."
                         })
-                        .color(MUTED),
+                        .color(muted()),
                     );
                     ui.add_space(12.0);
                     let wait = self.unlock_after.saturating_duration_since(Instant::now());
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut self.unlock_input)
                             .password(true)
-                            .hint_text("Window password")
+                            .hint_text(tr("Window password"))
                             .desired_width(260.0),
                     );
                     if !r.has_focus() && self.unlock_input.is_empty() {
@@ -431,7 +434,7 @@ impl ServerApp {
                     let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.add_space(8.0);
                     let can_try = wait.is_zero() && !self.unlock_input.is_empty();
-                    let clicked = ui.add_enabled(can_try, accent_button("Unlock")).clicked();
+                    let clicked = ui.add_enabled(can_try, accent_button(tr("Unlock"))).clicked();
                     if (clicked || enter) && can_try {
                         if self.config.check_window_password(&self.unlock_input) {
                             self.locked = false;
@@ -448,27 +451,59 @@ impl ServerApp {
                     }
                     if let Some(e) = &self.unlock_error {
                         ui.add_space(6.0);
-                        ui.label(RichText::new(e).color(WARN));
+                        ui.label(RichText::new(e).color(warn()));
                     }
                     if !wait.is_zero() {
-                        ui.label(RichText::new(format!("Try again in {} s", wait.as_secs() + 1)).color(MUTED));
+                        ui.label(RichText::new(format!("Try again in {} s", wait.as_secs() + 1)).color(muted()));
                         ctx.request_repaint_after(Duration::from_millis(250));
                     }
                     ui.add_space(18.0);
                     ui.label(
-                        RichText::new(
-                            "Forgot it? An administrator can run  PuirkleFTP-Server.exe --reset-window-password",
+                        RichText::new(tr("Forgot it? An administrator can run  PuirkleFTP-Server.exe --reset-window-password"),
                         )
                         .small()
-                        .color(MUTED),
+                        .color(muted()),
                     );
                 });
             });
     }
 
+    /// Theme and language apply at once and are saved straight away.
+    fn appearance_section(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new(tr("Appearance")).strong());
+        egui::Frame::none().fill(pane_bg()).rounding(8.0).inner_margin(12.0).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let (mut light, mut lang) = (self.config.light_theme, self.config.language);
+            egui::Grid::new("look").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                ui.label(tr("Theme"));
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut light, false, tr("Dark"));
+                    ui.radio_value(&mut light, true, tr("Light"));
+                });
+                ui.end_row();
+                ui.label(tr("Language"));
+                egui::ComboBox::from_id_salt("language").selected_text(lang.label()).show_ui(ui, |ui| {
+                    for l in crate::i18n::Lang::ALL {
+                        ui.selectable_value(&mut lang, l, l.label());
+                    }
+                });
+                ui.end_row();
+            });
+            if (light, lang) != (self.config.light_theme, self.config.language) {
+                apply_theme(ui.ctx(), light);
+                crate::i18n::set(lang);
+                self.config.light_theme = light;
+                self.config.language = lang;
+                self.draft.light_theme = light;
+                self.draft.language = lang;
+                self.save_config();
+            }
+        });
+    }
+
     fn window_password_section(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Window password").strong());
-        egui::Frame::none().fill(PANE_BG).rounding(8.0).inner_margin(12.0).show(ui, |ui| {
+        ui.label(RichText::new(tr("Window password")).strong());
+        egui::Frame::none().fill(pane_bg()).rounding(8.0).inner_margin(12.0).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let has = self.config.has_window_password();
             ui.label(
@@ -479,25 +514,25 @@ impl ServerApp {
                     "Ask for a password when this window opens, so other people using this PC cannot \
                      change users or settings. The server keeps running while the window is locked."
                 })
-                .color(MUTED),
+                .color(muted()),
             );
             ui.add_space(6.0);
             egui::Grid::new("window_pw").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                ui.label(if has { "New password" } else { "Password" });
+                ui.label(tr(if has { "New password" } else { "Password" }));
                 ui.add(egui::TextEdit::singleline(&mut self.pw_new).password(true).desired_width(220.0));
                 ui.end_row();
-                ui.label("Type it again");
+                ui.label(tr("Type it again"));
                 ui.add(egui::TextEdit::singleline(&mut self.pw_confirm).password(true).desired_width(220.0));
                 ui.end_row();
             });
             let mismatch = !self.pw_confirm.is_empty() && self.pw_new != self.pw_confirm;
             if mismatch {
-                ui.label(RichText::new("The two passwords are different.").color(WARN));
+                ui.label(RichText::new(tr("The two passwords are different.")).color(warn()));
             }
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 let ok = !self.pw_new.is_empty() && self.pw_new == self.pw_confirm;
-                if ui.add_enabled(ok, accent_button(if has { "Change password" } else { "Set password" })).clicked() {
+                if ui.add_enabled(ok, accent_button(tr(if has { "Change password" } else { "Set password" }))).clicked() {
                     let pw = std::mem::take(&mut self.pw_new);
                     self.pw_confirm.clear();
                     self.config.set_window_password(&pw);
@@ -507,10 +542,10 @@ impl ServerApp {
                     self.info(LogKind::Ok, "Window password saved. It is asked for the next time this window opens.");
                 }
                 if has {
-                    if ui.button("Lock now").clicked() {
+                    if ui.button(tr("Lock now")).clicked() {
                         self.locked = true;
                     }
-                    if ui.add(danger_button("Remove password")).clicked() {
+                    if ui.add(danger_button(tr("Remove password"))).clicked() {
                         self.config.set_window_password("");
                         self.draft.window_salt.clear();
                         self.draft.window_hash.clear();
@@ -621,40 +656,40 @@ impl ServerApp {
 
     fn header(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("header")
-            .frame(egui::Frame::none().fill(BAR_BG).inner_margin(egui::Margin::symmetric(14.0, 10.0)))
+            .frame(egui::Frame::none().fill(bar_bg()).inner_margin(egui::Margin::symmetric(14.0, 10.0)))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("PuirkleFTP Server").size(18.0).strong().color(ACCENT));
+                    ui.label(RichText::new(tr("PuirkleFTP Server")).size(18.0).strong().color(ACCENT));
                     ui.add_space(14.0);
                     let busy = self.svc_action.is_some();
                     if self.service_active() {
                         let port = self.svc_status.as_ref().map(|s| s.port).unwrap_or(self.config.port);
-                        status_dot(ui, OK);
-                        ui.label(RichText::new(format!("Running as a Windows service (port {port})")).color(OK).strong());
+                        status_dot(ui, ok());
+                        ui.label(RichText::new(trf("Running as a Windows service (port {})", &[&port])).color(ok()).strong());
                         ui.add_space(10.0);
-                        if ui.add_enabled(!busy, danger_button("■ Stop service")).clicked() {
+                        if ui.add_enabled(!busy, danger_button(tr("■ Stop service"))).clicked() {
                             self.service_command("--stop-service");
                         }
                     } else if self.server.is_some() {
-                        status_dot(ui, OK);
-                        ui.label(RichText::new(format!("Running on port {}", self.running_port)).color(OK).strong());
+                        status_dot(ui, ok());
+                        ui.label(RichText::new(trf("Running on port {}", &[&self.running_port])).color(ok()).strong());
                         ui.add_space(10.0);
-                        if ui.add(danger_button("■ Stop server")).clicked() {
+                        if ui.add(danger_button(tr("■ Stop server"))).clicked() {
                             self.stop();
                         }
                     } else {
-                        status_dot(ui, MUTED);
-                        ui.label(RichText::new("Stopped").color(MUTED).strong());
+                        status_dot(ui, muted());
+                        ui.label(RichText::new(tr("Stopped")).color(muted()).strong());
                         ui.add_space(10.0);
                         if self.svc.installed() {
                             if ui
-                                .add_enabled(!busy, accent_button("▶ Start service"))
-                                .on_hover_text("The server is installed as a Windows service; this starts it.")
+                                .add_enabled(!busy, accent_button(tr("▶ Start service")))
+                                .on_hover_text(tr("The server is installed as a Windows service; this starts it."))
                                 .clicked()
                             {
                                 self.service_command("--start-service");
                             }
-                        } else if ui.add(accent_button("▶ Start server")).clicked() {
+                        } else if ui.add(accent_button(tr("▶ Start server"))).clicked() {
                             self.start(ctx);
                         }
                     }
@@ -662,19 +697,19 @@ impl ServerApp {
                         ui.spinner();
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("About / Updates").clicked() {
+                        if ui.button(tr("About / Updates")).clicked() {
                             self.updater.check_now(ctx, true);
                         }
                     });
                 });
                 if let Some(e) = &self.error {
-                    ui.label(RichText::new(e).color(ERR));
+                    ui.label(RichText::new(e).color(err()));
                 }
                 if let Some(st) = &self.svc_status {
                     if !st.error.is_empty() {
-                        ui.label(RichText::new(format!("The service cannot listen: {}", st.error)).color(ERR));
+                        ui.label(RichText::new(format!("The service cannot listen: {}", st.error)).color(err()));
                     } else if !st.is_fresh() {
-                        ui.label(RichText::new("The service has not reported for a while.").color(WARN));
+                        ui.label(RichText::new(tr("The service has not reported for a while.")).color(warn()));
                     }
                 }
             });
@@ -684,14 +719,14 @@ impl ServerApp {
         egui::SidePanel::left("tabs")
             .resizable(false)
             .exact_width(150.0)
-            .frame(egui::Frame::none().fill(DEEP_BG).inner_margin(10.0))
+            .frame(egui::Frame::none().fill(deep_bg()).inner_margin(10.0))
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 8.0;
                 for (t, label) in [
-                    (Tab::Dashboard, "📊  Dashboard"),
-                    (Tab::Users, "👤  Users"),
-                    (Tab::Groups, "👥  Groups"),
-                    (Tab::Settings, "⚙  Settings"),
+                    (Tab::Dashboard, tr("📊  Dashboard")),
+                    (Tab::Users, tr("👤  Users")),
+                    (Tab::Groups, tr("👥  Groups")),
+                    (Tab::Settings, tr("⚙  Settings")),
                 ] {
                     let sel = self.tab == t;
                     let text = RichText::new(label).size(15.0);
@@ -728,13 +763,13 @@ impl ServerApp {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(if service { "📜 Log (from the service)" } else { "📜 Log" }).strong());
-                    ui.checkbox(&mut self.show_commands, "Show FTP commands");
+                    ui.checkbox(&mut self.show_commands, tr("Show FTP commands"));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if !service && ui.button("Clear").clicked() {
+                        if !service && ui.button(tr("Clear")).clicked() {
                             self.log.clear();
                         }
                         if service {
-                            ui.label(RichText::new(runner::log_file().display().to_string()).small().color(MUTED));
+                            ui.label(RichText::new(runner::log_file().display().to_string()).small().color(muted()));
                         }
                     });
                 });
@@ -746,18 +781,18 @@ impl ServerApp {
                     .show(ui, |ui| {
                         for l in lines.filter(|l| self.show_commands || l.kind != LogKind::Cmd) {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(&l.time).monospace().color(MUTED));
+                                ui.label(RichText::new(&l.time).monospace().color(muted()));
                                 if l.session > 0 {
                                     ui.label(RichText::new(format!("#{}", l.session)).monospace().color(ACCENT));
                                 }
                                 if !l.who.is_empty() {
-                                    ui.label(RichText::new(&l.who).color(MUTED));
+                                    ui.label(RichText::new(&l.who).color(muted()));
                                 }
                                 let c = match l.kind {
-                                    LogKind::Info => Color32::from_gray(200),
-                                    LogKind::Ok => OK,
-                                    LogKind::Err => ERR,
-                                    LogKind::Cmd => Color32::from_rgb(140, 160, 220),
+                                    LogKind::Info => info_text(),
+                                    LogKind::Ok => ok(),
+                                    LogKind::Err => err(),
+                                    LogKind::Cmd => cmd_text(),
                                 };
                                 ui.add(egui::Label::new(RichText::new(&l.text).color(c)).wrap_mode(TextWrapMode::Truncate));
                             });
@@ -791,28 +826,28 @@ impl ServerApp {
         let Some((sessions, down, up, total, bans, port)) = snap else {
             ui.add_space(30.0);
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new("The server is stopped").size(20.0).strong());
+                ui.label(RichText::new(tr("The server is stopped")).size(20.0).strong());
                 ui.add_space(6.0);
                 if self.config.users.is_empty() {
-                    ui.label("1. Add a user on the Users tab (name, password, and the folders they can see).");
+                    ui.label(tr("1. Add a user on the Users tab (name, password, and the folders they can see)."));
                     ui.label(if self.svc.installed() { "2. Click ▶ Start service." } else { "2. Click ▶ Start server." });
-                    ui.label("3. Connect from PuirkleFTP (or any FTP program) to this PC's address.");
+                    ui.label(tr("3. Connect from PuirkleFTP (or any FTP program) to this PC's address."));
                 } else if self.svc.installed() {
-                    ui.label("Click ▶ Start service at the top to let people connect.");
+                    ui.label(tr("Click ▶ Start service at the top to let people connect."));
                 } else {
-                    ui.label("Click ▶ Start server at the top to let people connect.");
+                    ui.label(tr("Click ▶ Start server at the top to let people connect."));
                 }
             });
             return;
         };
 
         if self.fw.needs_opening() {
-            egui::Frame::none().fill(Color32::from_rgb(70, 52, 20)).rounding(8.0).inner_margin(10.0).show(ui, |ui| {
+            egui::Frame::none().fill(warn_banner_bg()).rounding(8.0).inner_margin(10.0).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Windows Firewall blocks other computers from connecting.").color(WARN).strong());
+                    ui.label(RichText::new(tr("Windows Firewall blocks other computers from connecting.")).color(warn()).strong());
                     ui.add_enabled_ui(self.svc_action.is_none(), |ui| {
-                        if ui.add(accent_button("Open firewall")).clicked() {
+                        if ui.add(accent_button(tr("Open firewall"))).clicked() {
                             self.service_command("--open-firewall");
                         }
                     });
@@ -833,9 +868,9 @@ impl ServerApp {
         ui.ctx().request_repaint_after(Duration::from_millis(500));
 
         // Where to connect
-        egui::Frame::none().fill(PANE_BG).rounding(8.0).inner_margin(12.0).show(ui, |ui| {
+        egui::Frame::none().fill(pane_bg()).rounding(8.0).inner_margin(12.0).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new("Connect to this server with").strong());
+            ui.label(RichText::new(tr("Connect to this server with")).strong());
             let tls = match self.config.tls {
                 TlsMode::Off => "FTP",
                 TlsMode::Allow => "FTP or FTPS",
@@ -853,7 +888,7 @@ impl ServerApp {
             for a in addrs {
                 ui.label(RichText::new(a).monospace());
             }
-            ui.label(RichText::new(format!("Protocol: {tls}. Log in with a user from the Users tab.")).color(MUTED));
+            ui.label(RichText::new(format!("Protocol: {tls}. Log in with a user from the Users tab.")).color(muted()));
         });
         ui.add_space(8.0);
 
@@ -865,21 +900,21 @@ impl ServerApp {
                 ("Uploaded by users", human_size(up)),
                 ("Speed", format!("⬇ {}/s  ⬆ {}/s", human_size(speed_down as u64), human_size(speed_up as u64))),
             ] {
-                egui::Frame::none().fill(PANE_BG).rounding(8.0).inner_margin(10.0).show(ui, |ui| {
+                egui::Frame::none().fill(pane_bg()).rounding(8.0).inner_margin(10.0).show(ui, |ui| {
                     ui.vertical(|ui| {
-                        ui.label(RichText::new(label).small().color(MUTED));
+                        ui.label(RichText::new(label).small().color(muted()));
                         ui.label(RichText::new(value).size(17.0).strong());
                     });
                 });
             }
         });
         ui.add_space(8.0);
-        ui.label(RichText::new("Connected users").strong());
+        ui.label(RichText::new(tr("Connected users")).strong());
         let mut kick = None;
-        egui::Frame::none().fill(PANE_BG).rounding(8.0).inner_margin(8.0).show(ui, |ui| {
+        egui::Frame::none().fill(pane_bg()).rounding(8.0).inner_margin(8.0).show(ui, |ui| {
             ui.set_width(ui.available_width());
             if sessions.is_empty() {
-                ui.label(RichText::new("Nobody is connected.").color(MUTED));
+                ui.label(RichText::new(tr("Nobody is connected.")).color(muted()));
                 return;
             }
             egui::Grid::new("sessions").striped(true).num_columns(6).spacing([18.0, 6.0]).show(ui, |ui| {
@@ -905,10 +940,10 @@ impl ServerApp {
                             ));
                         }
                         None => {
-                            ui.label(RichText::new("idle").color(MUTED));
+                            ui.label(RichText::new(tr("idle")).color(muted()));
                         }
                     }
-                    if ui.small_button("Kick").on_hover_text("Disconnect this user").clicked() {
+                    if ui.small_button(tr("Kick")).on_hover_text(tr("Disconnect this user")).clicked() {
                         kick = Some(s.id);
                     }
                     ui.end_row();
@@ -917,19 +952,19 @@ impl ServerApp {
         });
 
         ui.add_space(8.0);
-        ui.label(RichText::new("Banned addresses").strong());
+        ui.label(RichText::new(tr("Banned addresses")).strong());
         let mut unban = None;
-        egui::Frame::none().fill(PANE_BG).rounding(8.0).inner_margin(8.0).show(ui, |ui| {
+        egui::Frame::none().fill(pane_bg()).rounding(8.0).inner_margin(8.0).show(ui, |ui| {
             ui.set_width(ui.available_width());
             if bans.is_empty() {
-                ui.label(RichText::new("Nobody is banned. Addresses are banned after too many wrong passwords (see Settings).").color(MUTED));
+                ui.label(RichText::new(tr("Nobody is banned. Addresses are banned after too many wrong passwords (see Settings).")).color(muted()));
                 return;
             }
             egui::Grid::new("bans").striped(true).num_columns(3).spacing([18.0, 6.0]).show(ui, |ui| {
                 for (ip, secs) in &bans {
                     ui.label(RichText::new(ip).monospace());
                     ui.label(format!("{} left", fmt_age(Duration::from_secs(*secs))));
-                    if ui.small_button("Unban").on_hover_text("Let this address connect again").clicked() {
+                    if ui.small_button(tr("Unban")).on_hover_text(tr("Let this address connect again")).clicked() {
                         unban = Some(ip.clone());
                     }
                     ui.end_row();
@@ -967,20 +1002,20 @@ impl ServerApp {
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(200.0);
-                ui.label(RichText::new("Users").strong());
-                egui::Frame::none().fill(PANE_BG).rounding(6.0).inner_margin(6.0).show(ui, |ui| {
+                ui.label(RichText::new(tr("Users")).strong());
+                egui::Frame::none().fill(pane_bg()).rounding(6.0).inner_margin(6.0).show(ui, |ui| {
                     egui::ScrollArea::vertical()
                         .max_height(300.0)
                         .min_scrolled_height(220.0)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             if self.config.users.is_empty() {
-                                ui.label(RichText::new("No users yet.\nClick ➕ Add user.").color(MUTED));
+                                ui.label(RichText::new(tr("No users yet.\nClick ➕ Add user.")).color(muted()));
                             }
                             for (i, u) in self.config.users.iter().enumerate() {
                                 let mut text = RichText::new(format!("👤 {}", u.name));
                                 if !u.enabled {
-                                    text = text.color(MUTED).strikethrough();
+                                    text = text.color(muted()).strikethrough();
                                 }
                                 if ui.selectable_label(self.user_sel == Some(i), text).clicked() {
                                     pick = Some(i);
@@ -989,10 +1024,10 @@ impl ServerApp {
                         });
                 });
                 ui.horizontal(|ui| {
-                    if ui.button("➕ Add user").clicked() {
+                    if ui.button(tr("➕ Add user")).clicked() {
                         add = true;
                     }
-                    if ui.add_enabled(self.user_sel.is_some(), egui::Button::new("🗑 Remove")).clicked() {
+                    if ui.add_enabled(self.user_sel.is_some(), egui::Button::new(tr("🗑 Remove"))).clicked() {
                         remove = true;
                     }
                 });
@@ -1028,56 +1063,56 @@ impl ServerApp {
 
     fn user_form(&mut self, ui: &mut egui::Ui) {
         let editing_existing = self.user_sel.is_some();
-        ui.label(RichText::new(if editing_existing { "Edit user" } else { "New user" }).strong());
+        ui.label(RichText::new(tr(if editing_existing { "Edit user" } else { "New user" })).strong());
         ui.add_space(4.0);
         let u = &mut self.user_edit;
         let groups = &self.config.groups;
         egui::Grid::new("user_form").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-            ui.label("User name");
+            ui.label(tr("User name"));
             ui.add(egui::TextEdit::singleline(&mut u.name).desired_width(260.0));
             ui.end_row();
 
-            ui.label("Password");
+            ui.label(tr("Password"));
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.new_password)
                         .password(!self.show_new_password)
-                        .hint_text(if u.has_password() { "(unchanged)" } else { "type a password" })
+                        .hint_text(tr(if u.has_password() { "(unchanged)" } else { "type a password" }))
                         .desired_width(220.0),
                 );
-                if ui.small_button("👁").on_hover_text("Show / hide").clicked() {
+                if ui.small_button(tr("👁")).on_hover_text(tr("Show / hide")).clicked() {
                     self.show_new_password = !self.show_new_password;
                 }
             });
             ui.end_row();
 
-            ui.label("Group");
-            let shown = if u.group.trim().is_empty() { "(no group)".to_string() } else { u.group.clone() };
+            ui.label(tr("Group"));
+            let shown = if u.group.trim().is_empty() { tr("(no group)").to_string() } else { u.group.clone() };
             egui::ComboBox::from_id_salt("user_group").selected_text(shown).width(200.0).show_ui(ui, |ui| {
-                ui.selectable_value(&mut u.group, String::new(), "(no group)");
+                ui.selectable_value(&mut u.group, String::new(), tr("(no group)"));
                 for g in groups {
                     ui.selectable_value(&mut u.group, g.name.clone(), &g.name);
                 }
             });
             ui.end_row();
 
-            ui.label("Speed limit");
+            ui.label(tr("Speed limit"));
             ui.horizontal(|ui| {
-                ui.label("⬇");
+                ui.label(tr("⬇"));
                 speed_field(ui, &mut u.max_down_kbps);
-                ui.label("⬆");
+                ui.label(tr("⬆"));
                 speed_field(ui, &mut u.max_up_kbps);
-                ui.label(RichText::new("0 = use the group's limit (or none)").small().color(MUTED));
+                ui.label(RichText::new(tr("0 = use the group's limit (or none)")).small().color(muted()));
             });
             ui.end_row();
 
-            ui.label("");
-            ui.checkbox(&mut u.enabled, "Account enabled");
+            ui.label(tr(""));
+            ui.checkbox(&mut u.enabled, tr("Account enabled"));
             ui.end_row();
         });
 
         ui.add_space(6.0);
-        ui.label(RichText::new("Folders").strong());
+        ui.label(RichText::new(tr("Folders")).strong());
         mounts_editor(ui, "user_mounts", &mut u.mounts);
         let group = groups.iter().find(|g| !u.group.is_empty() && g.name.eq_ignore_ascii_case(&u.group));
         if let Some(g) = group {
@@ -1086,26 +1121,26 @@ impl ServerApp {
                 ui.label(
                     RichText::new(format!("Also gets the folders of group {}: {}", g.name, list.join(", ")))
                         .small()
-                        .color(MUTED),
+                        .color(muted()),
                 );
             }
         } else if !u.group.is_empty() {
-            ui.label(RichText::new(format!("⚠ The group \"{}\" does not exist any more.", u.group)).color(WARN));
+            ui.label(RichText::new(format!("⚠ The group \"{}\" does not exist any more.", u.group)).color(warn()));
         }
         if u.mounts.is_empty() && group.map_or(true, |g| g.mounts.is_empty()) {
-            ui.label(RichText::new("⚠ This user has no folders yet, so they cannot log in.").color(WARN));
+            ui.label(RichText::new(tr("⚠ This user has no folders yet, so they cannot log in.")).color(warn()));
         }
         let no_password = !u.has_password() && self.new_password.is_empty();
         if no_password {
-            ui.label(RichText::new("⚠ Without a password anyone can log in as this user.").color(WARN));
+            ui.label(RichText::new(tr("⚠ Without a password anyone can log in as this user.")).color(warn()));
         }
         ui.label(
-            RichText::new("The user cannot go above these folders. If nothing is shown as \"/\", the top level just lists the folders.")
+            RichText::new(tr("The user cannot go above these folders. If nothing is shown as \"/\", the top level just lists the folders."))
                 .small()
-                .color(MUTED),
+                .color(muted()),
         );
         ui.add_space(8.0);
-        if ui.add(accent_button("💾 Save user")).clicked() {
+        if ui.add(accent_button(tr("💾 Save user"))).clicked() {
             let mut u = self.user_edit.clone();
             u.name = u.name.trim().to_string();
             let clash = self
@@ -1148,15 +1183,15 @@ impl ServerApp {
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(200.0);
-                ui.label(RichText::new("Groups").strong());
-                egui::Frame::none().fill(PANE_BG).rounding(6.0).inner_margin(6.0).show(ui, |ui| {
+                ui.label(RichText::new(tr("Groups")).strong());
+                egui::Frame::none().fill(pane_bg()).rounding(6.0).inner_margin(6.0).show(ui, |ui| {
                     egui::ScrollArea::vertical()
                         .max_height(300.0)
                         .min_scrolled_height(220.0)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             if self.config.groups.is_empty() {
-                                ui.label(RichText::new("No groups yet.\nGroups give several users the same folders and speed limits.").color(MUTED));
+                                ui.label(RichText::new(tr("No groups yet.\nGroups give several users the same folders and speed limits.")).color(muted()));
                             }
                             for (i, g) in self.config.groups.iter().enumerate() {
                                 if ui.selectable_label(self.group_sel == Some(i), format!("👥 {}", g.name)).clicked() {
@@ -1166,10 +1201,10 @@ impl ServerApp {
                         });
                 });
                 ui.horizontal(|ui| {
-                    if ui.button("➕ Add group").clicked() {
+                    if ui.button(tr("➕ Add group")).clicked() {
                         add = true;
                     }
-                    if ui.add_enabled(self.group_sel.is_some(), egui::Button::new("🗑 Remove")).clicked() {
+                    if ui.add_enabled(self.group_sel.is_some(), egui::Button::new(tr("🗑 Remove"))).clicked() {
                         remove = true;
                     }
                 });
@@ -1202,25 +1237,25 @@ impl ServerApp {
     }
 
     fn group_form(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new(if self.group_sel.is_some() { "Edit group" } else { "New group" }).strong());
+        ui.label(RichText::new(tr(if self.group_sel.is_some() { "Edit group" } else { "New group" })).strong());
         ui.add_space(4.0);
         let g = &mut self.group_edit;
         egui::Grid::new("group_form").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-            ui.label("Group name");
+            ui.label(tr("Group name"));
             ui.add(egui::TextEdit::singleline(&mut g.name).desired_width(260.0));
             ui.end_row();
-            ui.label("Speed limit");
+            ui.label(tr("Speed limit"));
             ui.horizontal(|ui| {
-                ui.label("⬇");
+                ui.label(tr("⬇"));
                 speed_field(ui, &mut g.max_down_kbps);
-                ui.label("⬆");
+                ui.label(tr("⬆"));
                 speed_field(ui, &mut g.max_up_kbps);
-                ui.label(RichText::new("per transfer, 0 = no limit").small().color(MUTED));
+                ui.label(RichText::new(tr("per transfer, 0 = no limit")).small().color(muted()));
             });
             ui.end_row();
         });
         ui.add_space(6.0);
-        ui.label(RichText::new("Folders for everyone in this group").strong());
+        ui.label(RichText::new(tr("Folders for everyone in this group")).strong());
         mounts_editor(ui, "group_mounts", &mut g.mounts);
         let old_name = self.group_sel.map(|i| self.config.groups[i].name.clone());
         let members: Vec<&str> = self
@@ -1237,15 +1272,15 @@ impl ServerApp {
                 format!("Members: {}", members.join(", "))
             })
             .small()
-            .color(MUTED),
+            .color(muted()),
         );
         ui.label(
-            RichText::new("A user's own folders and speed limits win over the group's when both are set.")
+            RichText::new(tr("A user's own folders and speed limits win over the group's when both are set."))
                 .small()
-                .color(MUTED),
+                .color(muted()),
         );
         ui.add_space(8.0);
-        if ui.add(accent_button("💾 Save group")).clicked() {
+        if ui.add(accent_button(tr("💾 Save group"))).clicked() {
             let mut g = self.group_edit.clone();
             g.name = g.name.trim().to_string();
             let clash = self
@@ -1293,24 +1328,24 @@ impl ServerApp {
         self.poll_acme(ui.ctx());
         let d = &mut self.draft;
         egui::Grid::new("settings").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
-            ui.label("Port");
+            ui.label(tr("Port"));
             ui.horizontal(|ui| {
                 ui.add(egui::DragValue::new(&mut d.port).range(1..=65535));
-                ui.label(RichText::new("21 is the normal FTP port").small().color(MUTED));
+                ui.label(RichText::new(tr("21 is the normal FTP port")).small().color(muted()));
             });
             ui.end_row();
 
-            ui.label("Who can connect");
+            ui.label(tr("Who can connect"));
             egui::ComboBox::from_id_salt("listen")
-                .selected_text(if d.listen_ip == "127.0.0.1" { "Only this PC" } else { "Any computer on the network" })
+                .selected_text(tr(if d.listen_ip == "127.0.0.1" { "Only this PC" } else { "Any computer on the network" }))
                 .width(260.0)
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut d.listen_ip, "0.0.0.0".to_string(), "Any computer on the network");
-                    ui.selectable_value(&mut d.listen_ip, "127.0.0.1".to_string(), "Only this PC");
+                    ui.selectable_value(&mut d.listen_ip, "0.0.0.0".to_string(), tr("Any computer on the network"));
+                    ui.selectable_value(&mut d.listen_ip, "127.0.0.1".to_string(), tr("Only this PC"));
                 });
             ui.end_row();
 
-            ui.label("Encryption");
+            ui.label(tr("Encryption"));
             ui.vertical(|ui| {
                 for m in TlsMode::ALL {
                     ui.radio_value(&mut d.tls, m, m.label());
@@ -1318,26 +1353,26 @@ impl ServerApp {
             });
             ui.end_row();
 
-            ui.label("Certificate");
+            ui.label(tr("Certificate"));
             ui.vertical(|ui| {
                 let le = acme::usable(&self.config);
                 if le {
                     ui.label(
-                        RichText::new("Let's Encrypt (trusted). In PuirkleFTP choose \"FTPS\" and connect with the domain name.")
+                        RichText::new(tr("Let's Encrypt (trusted). In PuirkleFTP choose \"FTPS\" and connect with the domain name."))
                             .small()
-                            .color(OK),
+                            .color(ok()),
                     );
                 } else {
                     ui.label(
-                        RichText::new("Self-signed, made automatically. In PuirkleFTP choose \"FTPS (allow self-signed)\".")
+                        RichText::new(tr("Self-signed, made automatically. In PuirkleFTP choose \"FTPS (allow self-signed)\"."))
                             .small()
-                            .color(MUTED),
+                            .color(muted()),
                     );
                 }
                 if let Some(fp) = &self.fingerprint {
                     ui.label(RichText::new(format!("SHA-256: {fp}")).small().monospace());
                 }
-                if !le && ui.button("Make a new self-signed certificate").clicked() {
+                if !le && ui.button(tr("Make a new self-signed certificate")).clicked() {
                     match config::regenerate_certificate() {
                         Ok(()) => {
                             self.fingerprint = config::certificate_fingerprint(&self.config);
@@ -1349,36 +1384,36 @@ impl ServerApp {
             });
             ui.end_row();
 
-            ui.label("Let's Encrypt");
+            ui.label(tr("Let's Encrypt"));
             ui.vertical(|ui| {
                 ui.label(
                     RichText::new(
-                        "A free certificate that every FTP program trusts, so nobody has to accept a warning. \
+                        tr("A free certificate that every FTP program trusts, so nobody has to accept a warning. \
                          Needs a domain name that points to this server, with port 80 reaching this PC \
-                         (Let's Encrypt checks the domain there). It is renewed automatically.",
+                         (Let's Encrypt checks the domain there). It is renewed automatically."),
                     )
                     .small()
-                    .color(MUTED),
+                    .color(muted()),
                 );
                 ui.horizontal(|ui| {
-                    ui.label("Domain");
-                    ui.add(egui::TextEdit::singleline(&mut d.acme_domain).hint_text("ftp.example.com").desired_width(220.0));
+                    ui.label(tr("Domain"));
+                    ui.add(egui::TextEdit::singleline(&mut d.acme_domain).hint_text(tr("ftp.example.com")).desired_width(220.0));
                 });
                 if !d.acme_domain.trim().is_empty() {
                     if let Some(p) = acme::domain_problem(&d.acme_domain) {
-                        ui.label(RichText::new(p).small().color(WARN));
+                        ui.label(RichText::new(p).small().color(warn()));
                     }
                 }
                 ui.horizontal(|ui| {
-                    ui.label("E-mail");
+                    ui.label(tr("E-mail"));
                     ui.add(
                         egui::TextEdit::singleline(&mut d.acme_email)
-                            .hint_text("optional, for expiry warnings")
+                            .hint_text(tr("optional, for expiry warnings"))
                             .desired_width(220.0),
                     );
                 });
                 ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut d.acme_agreed, "I agree to the");
+                    ui.checkbox(&mut d.acme_agreed, tr("I agree to the"));
                     ui.hyperlink_to("Let's Encrypt Subscriber Agreement", acme::SUBSCRIBER_AGREEMENT);
                 });
                 if let Some(i) = &self.acme_info {
@@ -1389,7 +1424,7 @@ impl ServerApp {
                         if i.issuer.is_empty() { "Let's Encrypt" } else { &i.issuer },
                         if left >= 0 { format!("{left} days left") } else { "expired".into() }
                     );
-                    ui.label(RichText::new(text).small().color(if left > 7 { OK } else { WARN }));
+                    ui.label(RichText::new(text).small().color(if left > 7 { ok() } else { warn() }));
                 }
                 let saved = self.config.acme_domain == d.acme_domain
                     && self.config.acme_agreed == d.acme_agreed
@@ -1397,98 +1432,98 @@ impl ServerApp {
                 let busy = self.acme_job.is_some() || acme::busy();
                 ui.horizontal(|ui| {
                     let ready = saved && d.acme_agreed && acme::domain_problem(&d.acme_domain).is_none() && !busy;
-                    if ui.add_enabled(ready, egui::Button::new("Get certificate now")).clicked() {
+                    if ui.add_enabled(ready, egui::Button::new(tr("Get certificate now"))).clicked() {
                         fetch_now = true;
                     }
                     if busy {
                         ui.spinner();
-                        ui.label(RichText::new("Working… see the log below").small().color(MUTED));
+                        ui.label(RichText::new(tr("Working… see the log below")).small().color(muted()));
                     }
                 });
                 if !saved {
-                    ui.label(RichText::new("Save the settings first.").small().color(MUTED));
+                    ui.label(RichText::new(tr("Save the settings first.")).small().color(muted()));
                 }
             });
             ui.end_row();
 
-            ui.label("Passive ports");
+            ui.label(tr("Passive ports"));
             ui.horizontal(|ui| {
                 ui.add(egui::DragValue::new(&mut d.passive_min).range(1024..=65535));
-                ui.label("to");
+                ui.label(tr("to"));
                 ui.add(egui::DragValue::new(&mut d.passive_max).range(1024..=65535));
             });
             ui.end_row();
 
-            ui.label("Public IP (optional)");
+            ui.label(tr("Public IP (optional)"));
             ui.vertical(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut d.external_ip).hint_text("only for access from the internet").desired_width(260.0));
+                ui.add(egui::TextEdit::singleline(&mut d.external_ip).hint_text(tr("only for access from the internet")).desired_width(260.0));
                 ui.label(
-                    RichText::new("If people connect from the internet, forward the port and the passive ports on your router.")
+                    RichText::new(tr("If people connect from the internet, forward the port and the passive ports on your router."))
                         .small()
-                        .color(MUTED),
+                        .color(muted()),
                 );
             });
             ui.end_row();
 
-            ui.label("Max connections");
+            ui.label(tr("Max connections"));
             ui.add(egui::DragValue::new(&mut d.max_connections).range(1..=1000));
             ui.end_row();
 
-            ui.label("Speed limit for everyone");
+            ui.label(tr("Speed limit for everyone"));
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
-                    ui.label("⬇ Downloads");
+                    ui.label(tr("⬇ Downloads"));
                     speed_field(ui, &mut d.max_down_kbps);
-                    ui.label("⬆ Uploads");
+                    ui.label(tr("⬆ Uploads"));
                     speed_field(ui, &mut d.max_up_kbps);
                 });
-                ui.label(RichText::new("Shared by all users together. 0 = no limit.").small().color(MUTED));
+                ui.label(RichText::new(tr("Shared by all users together. 0 = no limit.")).small().color(muted()));
             });
             ui.end_row();
 
-            ui.label("Wrong passwords");
+            ui.label(tr("Wrong passwords"));
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
-                    ui.label("Ban an address after");
+                    ui.label(tr("Ban an address after"));
                     ui.add(egui::DragValue::new(&mut d.ban_after_failed).range(0..=1000));
-                    ui.label("failed logins within");
+                    ui.label(tr("failed logins within"));
                     ui.add(egui::DragValue::new(&mut d.ban_window_minutes).range(1..=10_000).suffix(" min"));
                 });
                 ui.horizontal(|ui| {
-                    ui.label("for");
+                    ui.label(tr("for"));
                     ui.add(egui::DragValue::new(&mut d.ban_minutes).range(1..=1_000_000).suffix(" min"));
-                    ui.label(RichText::new("Set the count to 0 to never ban.").small().color(MUTED));
+                    ui.label(RichText::new(tr("Set the count to 0 to never ban.")).small().color(muted()));
                 });
             });
             ui.end_row();
 
-            ui.label("Blocked addresses");
+            ui.label(tr("Blocked addresses"));
             ip_list_editor(ui, "deny_new", &mut d.deny_ips, &mut self.new_deny);
             ui.end_row();
 
-            ui.label("Only allow");
+            ui.label(tr("Only allow"));
             ui.vertical(|ui| {
                 ip_list_editor(ui, "allow_new", &mut d.allow_ips, &mut self.new_allow);
                 ui.label(
-                    RichText::new("Leave empty to allow everyone. If you add any, only those addresses can connect.")
+                    RichText::new(tr("Leave empty to allow everyone. If you add any, only those addresses can connect."))
                         .small()
-                        .color(MUTED),
+                        .color(muted()),
                 );
                 if !d.allow_ips.is_empty() && !d.allow_ips.iter().any(|r| IpRule::parse(r).is_some_and(|r| r.matches([127, 0, 0, 1].into()))) {
-                    ui.label(RichText::new("⚠ This PC (127.0.0.1) is not in the list.").color(WARN));
+                    ui.label(RichText::new(tr("⚠ This PC (127.0.0.1) is not in the list.")).color(warn()));
                 }
             });
             ui.end_row();
 
-            ui.label("Welcome message");
+            ui.label(tr("Welcome message"));
             ui.add(egui::TextEdit::singleline(&mut d.welcome).desired_width(320.0));
             ui.end_row();
 
-            ui.label("");
-            ui.checkbox(&mut d.start_on_launch, "Start the server when this program opens");
+            ui.label(tr(""));
+            ui.checkbox(&mut d.start_on_launch, tr("Start the server when this program opens"));
             ui.end_row();
-            ui.label("");
-            ui.checkbox(&mut d.check_updates, "Check for updates at startup");
+            ui.label(tr(""));
+            ui.checkbox(&mut d.check_updates, tr("Check for updates at startup"));
             ui.end_row();
         });
         ui.add_space(10.0);
@@ -1497,7 +1532,7 @@ impl ServerApp {
             || self.draft.tls != self.config.tls;
         let service = self.service_active();
         ui.horizontal(|ui| {
-            if ui.add(accent_button("💾 Save settings")).clicked() {
+            if ui.add(accent_button(tr("💾 Save settings"))).clicked() {
                 let users = std::mem::take(&mut self.config.users);
                 let groups = std::mem::take(&mut self.config.groups);
                 self.config = self.draft.clone();
@@ -1508,29 +1543,31 @@ impl ServerApp {
                 }
                 self.save_config();
                 self.draft = self.config.clone();
-                self.info(LogKind::Ok, if service { "Settings saved; the service picks them up in a moment" } else { "Settings saved" });
+                self.info(LogKind::Ok, tr(if service { "Settings saved; the service picks them up in a moment" } else { "Settings saved" }));
                 if network_changed && self.server.is_some() {
                     self.info(LogKind::Info, "Restarting the server to use the new port / encryption settings…");
                     self.stop();
                     self.start(ui.ctx());
                 }
             }
-            if ui.button("Undo changes").clicked() {
+            if ui.button(tr("Undo changes")).clicked() {
                 self.draft = self.config.clone();
             }
         });
         if network_changed && (self.server.is_some() || service) {
-            ui.label(RichText::new("Saving restarts the server; connected users will be disconnected.").color(WARN));
+            ui.label(RichText::new(tr("Saving restarts the server; connected users will be disconnected.")).color(warn()));
         }
         ui.add_space(6.0);
         ui.label(
             RichText::new(format!("Settings file: {}", config::config_file().display()))
                 .small()
-                .color(MUTED),
+                .color(muted()),
         );
         if fetch_now {
             self.fetch_certificate(ui.ctx());
         }
+        ui.add_space(14.0);
+        self.appearance_section(ui);
         ui.add_space(14.0);
         self.window_password_section(ui);
         ui.add_space(14.0);
@@ -1541,7 +1578,7 @@ impl ServerApp {
         let mut on = crate::shortcut::is_present(START_MENU_NAME);
         if !crate::update::installed()
             && ui
-                .checkbox(&mut on, "Show PuirkleFTP Server in the Start menu and Windows Search")
+                .checkbox(&mut on, tr("Show PuirkleFTP Server in the Start menu and Windows Search"))
                 .changed()
         {
             let r = if on {
@@ -1558,24 +1595,24 @@ impl ServerApp {
     }
 
     fn firewall_section(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Windows Firewall").strong());
-        egui::Frame::none().fill(PANE_BG).rounding(8.0).inner_margin(12.0).show(ui, |ui| {
+        ui.label(RichText::new(tr("Windows Firewall")).strong());
+        egui::Frame::none().fill(pane_bg()).rounding(8.0).inner_margin(12.0).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(
                 RichText::new(
-                    "Lets other computers through Windows Firewall to this program, on every port it uses \
+                    tr("Lets other computers through Windows Firewall to this program, on every port it uses \
                      (the FTP port and the passive ports). This is done automatically when the server or the \
-                     service starts. A router or cloud firewall in front of this PC must be opened separately.",
+                     service starts. A router or cloud firewall in front of this PC must be opened separately."),
                 )
-                .color(MUTED),
+                .color(muted()),
             );
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.label("State:");
+                ui.label(tr("State:"));
                 let c = match self.fw {
-                    FwState::Open => OK,
-                    FwState::Checking => Color32::from_gray(200),
-                    _ => WARN,
+                    FwState::Open => ok(),
+                    FwState::Checking => info_text(),
+                    _ => warn(),
                 };
                 ui.label(RichText::new(self.fw.label()).color(c).strong());
                 if self.fw == FwState::Checking {
@@ -1587,13 +1624,13 @@ impl ServerApp {
             ui.horizontal(|ui| {
                 ui.add_enabled_ui(!busy, |ui| {
                     if self.fw == FwState::Open {
-                        if ui.add(danger_button("Remove rule")).clicked() {
+                        if ui.add(danger_button(tr("Remove rule"))).clicked() {
                             self.service_command("--close-firewall");
                         }
-                    } else if ui.add(accent_button("Open firewall")).clicked() {
+                    } else if ui.add(accent_button(tr("Open firewall"))).clicked() {
                         self.service_command("--open-firewall");
                     }
-                    if ui.button("Check again").clicked() {
+                    if ui.button(tr("Check again")).clicked() {
                         let ctx = ui.ctx().clone();
                         self.check_firewall(&ctx);
                     }
@@ -1603,28 +1640,28 @@ impl ServerApp {
     }
 
     fn service_section(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Windows service").strong());
-        egui::Frame::none().fill(PANE_BG).rounding(8.0).inner_margin(12.0).show(ui, |ui| {
+        ui.label(RichText::new(tr("Windows service")).strong());
+        egui::Frame::none().fill(pane_bg()).rounding(8.0).inner_margin(12.0).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(
                 RichText::new(
-                    "Run the server in the background whenever Windows starts, even when nobody is logged in. \
-                     This window can then be closed; open it again to change users and settings.",
+                    tr("Run the server in the background whenever Windows starts, even when nobody is logged in. \
+                     This window can then be closed; open it again to change users and settings."),
                 )
-                .color(MUTED),
+                .color(muted()),
             );
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.label("State:");
+                ui.label(tr("State:"));
                 let c = match self.svc {
-                    SvcState::Running => OK,
-                    SvcState::Unknown => WARN,
-                    _ => Color32::from_gray(200),
+                    SvcState::Running => ok(),
+                    SvcState::Unknown => warn(),
+                    _ => info_text(),
                 };
                 ui.label(RichText::new(self.svc.label()).color(c).strong());
                 if self.svc_action.is_some() {
                     ui.spinner();
-                    ui.label(RichText::new("Waiting for Windows…").color(MUTED));
+                    ui.label(RichText::new(tr("Waiting for Windows…")).color(muted()));
                 }
             });
             ui.add_space(4.0);
@@ -1632,7 +1669,7 @@ impl ServerApp {
             ui.horizontal(|ui| {
                 ui.add_enabled_ui(!busy, |ui| {
                     if !self.svc.installed() {
-                        if ui.add(accent_button("Install and start")).clicked() {
+                        if ui.add(accent_button(tr("Install and start"))).clicked() {
                             if self.server.is_some() {
                                 self.stop();
                                 self.info(LogKind::Info, "Stopped this window's server so the service can use the port.");
@@ -1642,12 +1679,12 @@ impl ServerApp {
                     } else {
                         match self.svc {
                             SvcState::Running | SvcState::Starting => {
-                                if ui.add(danger_button("Stop")).clicked() {
+                                if ui.add(danger_button(tr("Stop"))).clicked() {
                                     self.service_command("--stop-service");
                                 }
                             }
                             _ => {
-                                if ui.add(accent_button("Start")).clicked() {
+                                if ui.add(accent_button(tr("Start"))).clicked() {
                                     if self.server.is_some() {
                                         self.stop();
                                     }
@@ -1656,13 +1693,13 @@ impl ServerApp {
                                 }
                             }
                         }
-                        if ui.add(danger_button("Uninstall")).clicked() {
+                        if ui.add(danger_button(tr("Uninstall"))).clicked() {
                             self.service_command("--uninstall-service");
                         }
                     }
                 });
             });
-            ui.label(RichText::new("These buttons need administrator rights; Windows will ask.").small().color(MUTED));
+            ui.label(RichText::new(tr("These buttons need administrator rights; Windows will ask.")).small().color(muted()));
         });
     }
 }
@@ -1680,7 +1717,7 @@ impl eframe::App for ServerApp {
         self.tabs(ctx);
         self.log_panel(ctx);
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(Color32::from_rgb(19, 18, 26)).inner_margin(14.0))
+            .frame(egui::Frame::none().fill(central_bg()).inner_margin(14.0))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.tab {
                     Tab::Dashboard => self.dashboard(ui),

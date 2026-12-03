@@ -7,13 +7,14 @@
 //! downloading and running the new Setup instead (it may need admin rights).
 #![allow(dead_code)]
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, RichText};
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
 
-use crate::theme::{accent_button, ACCENT, ERR, MUTED, OK};
+use crate::i18n::tr;
+use crate::theme::{accent_button, err, muted, ok, strong_text, update_bar_bg, ACCENT};
 
 /// GitHub repository that publishes releases.
 pub const REPO: &str = "Puirkle/PuirkleFTP";
@@ -255,7 +256,7 @@ impl Updater {
             egui::TopBottomPanel::top("update_banner")
                 .frame(
                     egui::Frame::none()
-                        .fill(Color32::from_rgb(52, 36, 100))
+                        .fill(update_bar_bg())
                         .inner_margin(egui::Margin::symmetric(12.0, 6.0)),
                 )
                 .show(ctx, |ui| {
@@ -264,7 +265,7 @@ impl Updater {
         }
         if self.show_window {
             let mut open = true;
-            egui::Window::new("Updates")
+            egui::Window::new(tr("Updates"))
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
@@ -276,21 +277,21 @@ impl Updater {
                         State::Idle | State::Checking => {
                             ui.horizontal(|ui| {
                                 ui.spinner();
-                                ui.label("Checking GitHub for a newer version…");
+                                ui.label(tr("Checking GitHub for a newer version…"));
                             });
                         }
                         State::UpToDate => {
-                            ui.label(RichText::new("✔ You have the latest version.").color(OK));
+                            ui.label(RichText::new(tr("✔ You have the latest version.")).color(ok()));
                         }
                         State::Failed(e) => {
-                            ui.label(RichText::new(e).color(ERR));
+                            ui.label(RichText::new(e).color(err()));
                         }
                         _ => {
                             ui.horizontal(|ui| self.banner_contents(ui, ctx, restart_warning));
                             if let State::Available(r) = &self.state {
                                 if !r.notes.trim().is_empty() {
                                     ui.add_space(6.0);
-                                    ui.label(RichText::new("What's new:").strong());
+                                    ui.label(RichText::new(tr("What's new:")).strong());
                                     egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
                                         ui.label(r.notes.trim());
                                     });
@@ -299,7 +300,7 @@ impl Updater {
                         }
                     }
                     ui.add_space(6.0);
-                    ui.label(RichText::new(format!("Updates come from github.com/{REPO}")).small().color(MUTED));
+                    ui.label(RichText::new(format!("Updates come from github.com/{REPO}")).small().color(muted()));
                 });
             if !open {
                 self.show_window = false;
@@ -310,21 +311,21 @@ impl Updater {
     fn banner_contents(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, restart_warning: Option<&str>) {
         match self.state.clone() {
             State::Available(r) => {
-                ui.label(RichText::new(format!("⬆ PuirkleFTP {} is available", r.version)).strong().color(Color32::WHITE));
-                ui.label(RichText::new(format!("(you have {VERSION})")).color(MUTED));
+                ui.label(RichText::new(format!("⬆ PuirkleFTP {} is available", r.version)).strong().color(strong_text()));
+                ui.label(RichText::new(format!("(you have {VERSION})")).color(muted()));
                 if let Some(w) = restart_warning {
-                    ui.label(RichText::new(w).small().color(MUTED));
+                    ui.label(RichText::new(w).small().color(muted()));
                 }
-                if ui.add(accent_button("Update now")).clicked() {
+                if ui.add(accent_button(tr("Update now"))).clicked() {
                     self.start_install(r, ctx);
                 }
-                if ui.button("Later").clicked() {
+                if ui.button(tr("Later")).clicked() {
                     self.dismissed = true;
                     self.show_window = false;
                 }
             }
             State::Downloading(d, t) => {
-                ui.label("Downloading update…");
+                ui.label(tr("Downloading update…"));
                 let f = if t > 0 { d as f32 / t as f32 } else { 0.0 };
                 ui.add(egui::ProgressBar::new(f).desired_width(220.0).fill(ACCENT).show_percentage());
             }
@@ -334,18 +335,18 @@ impl Updater {
                 } else {
                     ("✔ Update installed.", "Restart now")
                 };
-                ui.label(RichText::new(text).color(OK).strong());
+                ui.label(RichText::new(text).color(ok()).strong());
                 if ui.add(accent_button(button)).clicked() {
                     Self::restart(&p, ctx);
                 }
-                if ui.button("Later").on_hover_text("The new version starts next time").clicked() {
+                if ui.button(tr("Later")).on_hover_text(tr("The new version starts next time")).clicked() {
                     self.dismissed = true;
                     self.show_window = false;
                 }
             }
             State::Failed(e) => {
-                ui.label(RichText::new(format!("Update failed: {e}")).color(ERR));
-                if ui.button("OK").clicked() {
+                ui.label(RichText::new(format!("Update failed: {e}")).color(err()));
+                if ui.button(tr("OK")).clicked() {
                     self.dismissed = true;
                 }
             }

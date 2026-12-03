@@ -50,7 +50,8 @@ pub struct Site {
     pub port: u16,
     #[serde(default)]
     pub user: String,
-    #[serde(default)]
+    /// Encrypted for this Windows user when written to disk.
+    #[serde(default, with = "crate::secret")]
     pub password: String,
     #[serde(default)]
     pub protocol: Protocol,
@@ -235,6 +236,7 @@ pub struct Proxy {
     pub host: String,
     pub port: u16,
     pub user: String,
+    #[serde(with = "crate::secret")]
     pub password: String,
 }
 
