@@ -24,6 +24,11 @@ From the [latest release](https://github.com/Puirkle/PuirkleFTP/releases/latest)
 
 Windows SmartScreen may warn about a new download: click *More info → Run anyway*.
 
+Both programs also run on Windows Server and on virtual machines without a graphics card: they
+draw with Direct3D, which Windows can do in software, and fall back to OpenGL. If the window
+still cannot open, a message says why. To force one renderer, set `PUIRKLE_RENDERER` to
+`wgpu` or `glow`.
+
 ## The client
 
 - **Quick connect bar**: host, user, password, port and protocol. You can paste addresses such as
@@ -209,6 +214,7 @@ Set `PUIRKLE_TEST_ACTIVE=1` to use active FTP, or `PUIRKLE_TEST_PROXY=socks5:hos
 | `src/update.rs` | Auto-update from GitHub releases (used by both programs) |
 | `src/theme.rs` | Colours and style (used by both programs) |
 | `src/shortcut.rs` | Start menu shortcut (used by both programs) |
+| `src/start.rs` | Opens the window: Direct3D or OpenGL, error message box (used by both programs) |
 | `src/server_main.rs` | Server entry point and command line |
 | `src/server/ftpd.rs` | The FTP / FTPS server engine |
 | `src/server/config.rs` | Server settings, users, certificate |

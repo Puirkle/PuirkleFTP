@@ -3,6 +3,7 @@
 
 mod server;
 mod shortcut;
+mod start;
 mod theme;
 mod update;
 
@@ -67,18 +68,17 @@ fn main() -> eframe::Result<()> {
         }
         _ => {}
     }
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("PuirkleFTP Server")
-            .with_inner_size([1060.0, 600.0])
-            .with_min_inner_size([760.0, 480.0])
-            .with_icon(theme::app_icon(true)),
-        ..Default::default()
-    };
-    eframe::run_native(
+    start::run(
         "PuirkleFTP Server",
-        options,
-        Box::new(|cc| Ok(Box::new(server::ui::ServerApp::new(cc)))),
+        || eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_title("PuirkleFTP Server")
+                .with_inner_size([1060.0, 600.0])
+                .with_min_inner_size([760.0, 480.0])
+                .with_icon(theme::app_icon(true)),
+            ..Default::default()
+        },
+        server::ui::ServerApp::new,
     )
 }
 
