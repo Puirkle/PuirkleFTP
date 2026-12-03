@@ -1,5 +1,6 @@
-//! Server settings and user accounts, stored in
-//! %APPDATA%\PuirkleFTP\server.json (passwords are salted SHA-256 hashes).
+//! Server settings, user accounts and groups, stored in
+//! %ProgramData%\PuirkleFTP\server.json (passwords are salted SHA-256 hashes).
+//! The folder is shared by the window and the Windows service.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -29,6 +30,45 @@ impl TlsMode {
     }
 }
 
+/// A folder on this PC that a user sees at `virtual_path` (e.g. "/" or "/shared").
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Mount {
+    pub virtual_path: String,
+    pub real_path: String,
+    /// Download files and list folders.
+    pub can_read: bool,
+    /// Upload files, create folders, rename.
+    pub can_write: bool,
+    /// Delete and overwrite files and folders.
+    pub can_delete: bool,
+}
+
+impl Default for Mount {
+    fn default() -> Self {
+        Self {
+            virtual_path: "/".into(),
+            real_path: String::new(),
+            can_read: true,
+            can_write: true,
+            can_delete: false,
+        }
+    }
+}
+
+/// Clean up a virtual path such as "shared/" into "/shared".
+/// Returns None for names that could escape a folder ("..", "\", ":", NUL).
+pub fn normalize_vpath(p: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    for part in p.trim().split('/').filter(|s| !s.is_empty()) {
+        if part.chars().all(|c| c == '.') || part.contains(['\\', ':', '\0']) {
+            return None;
+        }
+        parts.push(part);
+    }
+    Some(format!("/{}", parts.join("/")))
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct User {
@@ -37,13 +77,21 @@ pub struct User {
     /// Hex salt and hash. An empty hash means "no password needed".
     pub salt: String,
     pub hash: String,
-    /// Folder on this PC the user sees as "/".
+    /// Folders this user can see.
+    pub mounts: Vec<Mount>,
+    /// Name of the user's group; empty means none.
+    pub group: String,
+    /// Download / upload limits in KB/s; 0 means "use the group's limit".
+    pub max_down_kbps: u64,
+    pub max_up_kbps: u64,
+    /// Old (single folder) format, only read to migrate it into `mounts`.
+    #[serde(skip_serializing)]
     pub home: String,
-    /// Download files and list folders.
+    #[serde(skip_serializing)]
     pub can_read: bool,
-    /// Upload files, create folders, rename.
+    #[serde(skip_serializing)]
     pub can_write: bool,
-    /// Delete files and folders.
+    #[serde(skip_serializing)]
     pub can_delete: bool,
 }
 
@@ -54,12 +102,27 @@ impl Default for User {
             enabled: true,
             salt: String::new(),
             hash: String::new(),
+            mounts: Vec::new(),
+            group: String::new(),
+            max_down_kbps: 0,
+            max_up_kbps: 0,
             home: String::new(),
             can_read: true,
             can_write: true,
             can_delete: false,
         }
     }
+}
+
+/// A set of folders and speed limits shared by several users.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Group {
+    pub name: String,
+    pub mounts: Vec<Mount>,
+    /// Download / upload limits in KB/s; 0 means unlimited.
+    pub max_down_kbps: u64,
+    pub max_up_kbps: u64,
 }
 
 const HASH_ROUNDS: u32 = 20_000;
@@ -108,6 +171,20 @@ impl User {
         let a = hash_password(&self.salt, password);
         a.len() == self.hash.len() && a.bytes().zip(self.hash.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
     }
+
+    /// Turn the old single "home" folder into a "/" mount.
+    pub fn migrate(&mut self) {
+        if self.mounts.is_empty() && !self.home.trim().is_empty() {
+            self.mounts.push(Mount {
+                virtual_path: "/".into(),
+                real_path: self.home.clone(),
+                can_read: self.can_read,
+                can_write: self.can_write,
+                can_delete: self.can_delete,
+            });
+        }
+        self.home.clear();
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -126,6 +203,20 @@ pub struct ServerConfig {
     pub start_on_launch: bool,
     pub check_updates: bool,
     pub users: Vec<User>,
+    pub groups: Vec<Group>,
+    /// Addresses or ranges (e.g. "10.0.0.0/8") that may never connect.
+    pub deny_ips: Vec<String>,
+    /// If not empty, only these addresses or ranges may connect.
+    pub allow_ips: Vec<String>,
+    /// Ban an address after this many failed logins (0 = never).
+    pub ban_after_failed: u32,
+    /// ...within this many minutes...
+    pub ban_window_minutes: u64,
+    /// ...for this many minutes.
+    pub ban_minutes: u64,
+    /// Server-wide download / upload limits in KB/s, shared by everyone (0 = unlimited).
+    pub max_down_kbps: u64,
+    pub max_up_kbps: u64,
 }
 
 impl Default for ServerConfig {
@@ -142,39 +233,122 @@ impl Default for ServerConfig {
             start_on_launch: false,
             check_updates: true,
             users: Vec::new(),
+            groups: Vec::new(),
+            deny_ips: Vec::new(),
+            allow_ips: Vec::new(),
+            ban_after_failed: 5,
+            ban_window_minutes: 10,
+            ban_minutes: 60,
+            max_down_kbps: 0,
+            max_up_kbps: 0,
         }
     }
 }
 
+/// The settings folder: %ProgramData%\PuirkleFTP, or PUIRKLE_SERVER_DIR if set.
 pub fn config_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("PUIRKLE_SERVER_DIR") {
         return PathBuf::from(d);
     }
-    dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("PuirkleFTP")
+    let base = std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    let dir = base.join("PuirkleFTP");
+    static MIGRATE: std::sync::Once = std::sync::Once::new();
+    MIGRATE.call_once(|| migrate_old_dir(&dir));
+    dir
 }
 
-fn config_file() -> PathBuf {
+/// Copy settings from the old per-user folder (%APPDATA%\PuirkleFTP) once.
+fn migrate_old_dir(new_dir: &std::path::Path) {
+    let Some(old_dir) = dirs::config_dir().map(|d| d.join("PuirkleFTP")) else { return };
+    if old_dir == new_dir || !old_dir.join("server.json").is_file() || new_dir.join("server.json").exists() {
+        return;
+    }
+    if fs::create_dir_all(new_dir).is_err() {
+        return;
+    }
+    for f in ["server.json", "server-cert.pem", "server-key.pem"] {
+        let (from, to) = (old_dir.join(f), new_dir.join(f));
+        if from.is_file() && !to.exists() {
+            let _ = fs::copy(&from, &to);
+        }
+    }
+}
+
+pub fn config_file() -> PathBuf {
     config_dir().join("server.json")
 }
 
 impl ServerConfig {
+    /// Load the settings; missing or broken files give the defaults.
     pub fn load() -> Self {
-        fs::read_to_string(config_file())
-            .ok()
-            .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
-            .unwrap_or_default()
+        Self::try_load().unwrap_or_default()
+    }
+
+    /// Load the settings, reporting a broken file instead of using defaults.
+    /// A missing file gives the defaults.
+    pub fn try_load() -> Result<Self, String> {
+        let text = match fs::read_to_string(config_file()) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e.to_string()),
+        };
+        let mut cfg: Self = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
+        cfg.migrate();
+        Ok(cfg)
+    }
+
+    /// Upgrade older settings files in memory.
+    pub fn migrate(&mut self) {
+        for u in &mut self.users {
+            u.migrate();
+        }
     }
 
     pub fn save(&self) -> Result<(), String> {
         fs::create_dir_all(config_dir()).map_err(|e| e.to_string())?;
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(config_file(), json).map_err(|e| e.to_string())
+        // Write a temporary file first so the service never reads half a file.
+        let tmp = config_dir().join("server.json.tmp");
+        fs::write(&tmp, json).map_err(|e| e.to_string())?;
+        fs::rename(&tmp, config_file()).map_err(|e| e.to_string())
     }
 
     pub fn find_user(&self, name: &str) -> Option<&User> {
         self.users.iter().find(|u| u.name.eq_ignore_ascii_case(name))
+    }
+
+    pub fn find_group(&self, name: &str) -> Option<&Group> {
+        if name.trim().is_empty() {
+            return None;
+        }
+        self.groups.iter().find(|g| g.name.eq_ignore_ascii_case(name.trim()))
+    }
+
+    /// The user's own folders plus the group's; the user's win on the same path.
+    pub fn effective_mounts(&self, user: &User) -> Vec<Mount> {
+        let mut out: Vec<Mount> = Vec::new();
+        let group = self.find_group(&user.group).map(|g| g.mounts.as_slice()).unwrap_or(&[]);
+        for m in user.mounts.iter().chain(group) {
+            let Some(vp) = normalize_vpath(&m.virtual_path) else { continue };
+            if out.iter().any(|o| o.virtual_path.eq_ignore_ascii_case(&vp)) {
+                continue;
+            }
+            out.push(Mount { virtual_path: vp, ..m.clone() });
+        }
+        out
+    }
+
+    /// Download / upload limits for a user in bytes per second (0 = unlimited).
+    /// The user's own limit wins over the group's.
+    pub fn user_limits(&self, user: &User) -> (u64, u64) {
+        let g = self.find_group(&user.group);
+        let pick = |own: u64, grp: Option<u64>| if own > 0 { own } else { grp.unwrap_or(0) };
+        (
+            pick(user.max_down_kbps, g.map(|g| g.max_down_kbps)) * 1024,
+            pick(user.max_up_kbps, g.map(|g| g.max_up_kbps)) * 1024,
+        )
     }
 }
 
@@ -246,5 +420,53 @@ mod tests {
         assert!(u.check_password("s3cret"));
         assert!(!u.check_password("S3cret"));
         assert!(!u.check_password(""));
+    }
+
+    #[test]
+    fn migrates_old_user() {
+        let json = r#"{"port":2121,"users":[{"name":"bob","enabled":true,"salt":"","hash":"",
+            "home":"C:\\Data","can_read":true,"can_write":false,"can_delete":false}]}"#;
+        let mut cfg: ServerConfig = serde_json::from_str(json).unwrap();
+        cfg.migrate();
+        assert_eq!(cfg.port, 2121);
+        assert_eq!(cfg.ban_after_failed, 5);
+        let u = &cfg.users[0];
+        assert_eq!(
+            u.mounts,
+            vec![Mount { virtual_path: "/".into(), real_path: r"C:\Data".into(), can_read: true, can_write: false, can_delete: false }]
+        );
+        // The old fields are not written back.
+        let out = serde_json::to_string(&cfg).unwrap();
+        assert!(!out.contains("\"home\""));
+        // Migrating twice changes nothing.
+        let mut again: ServerConfig = serde_json::from_str(&out).unwrap();
+        again.migrate();
+        assert_eq!(again.users[0].mounts.len(), 1);
+    }
+
+    #[test]
+    fn group_mounts_and_limits() {
+        let mut cfg = ServerConfig::default();
+        cfg.groups.push(Group {
+            name: "Staff".into(),
+            mounts: vec![
+                Mount { virtual_path: "/shared".into(), real_path: "G1".into(), ..Mount::default() },
+                Mount { virtual_path: "/".into(), real_path: "G0".into(), ..Mount::default() },
+            ],
+            max_down_kbps: 100,
+            max_up_kbps: 50,
+        });
+        let u = User {
+            name: "a".into(),
+            group: "staff".into(),
+            mounts: vec![Mount { virtual_path: "shared/".into(), real_path: "U1".into(), ..Mount::default() }],
+            max_down_kbps: 10,
+            ..User::default()
+        };
+        let m = cfg.effective_mounts(&u);
+        assert_eq!(m.len(), 2);
+        assert_eq!((m[0].virtual_path.as_str(), m[0].real_path.as_str()), ("/shared", "U1"));
+        assert_eq!((m[1].virtual_path.as_str(), m[1].real_path.as_str()), ("/", "G0"));
+        assert_eq!(cfg.user_limits(&u), (10 * 1024, 50 * 1024));
     }
 }

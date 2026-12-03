@@ -10,12 +10,12 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use russh::client;
 use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh_sftp::client::SftpSession;
-use russh_sftp::protocol::{OpenFlags, StatusCode};
+use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 impl From<russh_sftp::client::error::Error> for RemoteError {
@@ -91,18 +91,45 @@ pub struct SftpConn {
     sftp: SftpSession,
 }
 
-pub fn connect(site: &Site, addr: SocketAddr) -> Result<(SftpConn, Vec<String>), ConnErr> {
-    let host = site.host.trim().to_string();
-    let user = site.user.trim().to_string();
-    if user.is_empty() {
-        return Err(ConnErr::Other("SFTP needs a user name.".into()));
-    }
-    let rt = tokio::runtime::Builder::new_multi_thread()
+fn runtime() -> Result<tokio::runtime::Runtime, ConnErr> {
+    tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .thread_name("sftp")
         .enable_all()
         .build()
-        .map_err(|e| ConnErr::Other(format!("Cannot start SFTP: {e}")))?;
+        .map_err(|e| ConnErr::Other(format!("Cannot start SFTP: {e}")))
+}
+
+pub fn connect(site: &Site, addr: SocketAddr) -> Result<(SftpConn, Vec<String>), ConnErr> {
+    if site.user.trim().is_empty() {
+        return Err(ConnErr::Other("SFTP needs a user name.".into()));
+    }
+    let rt = runtime()?;
+    let host = site.host.trim();
+    let tcp = rt
+        .block_on(async { tokio::time::timeout(Duration::from_secs(15), tokio::net::TcpStream::connect(addr)).await })
+        .map_err(|_| ConnErr::Unreachable(format!("Cannot connect to {host}:{}: timed out", site.port)))?
+        .map_err(|e| ConnErr::Unreachable(format!("Cannot connect to {host}:{}: {e}", site.port)))?;
+    finish(site, rt, tcp)
+}
+
+/// SFTP over an already open socket (used with a proxy).
+pub fn connect_stream(site: &Site, tcp: std::net::TcpStream) -> Result<(SftpConn, Vec<String>), ConnErr> {
+    if site.user.trim().is_empty() {
+        return Err(ConnErr::Other("SFTP needs a user name.".into()));
+    }
+    let rt = runtime()?;
+    tcp.set_nonblocking(true).map_err(|e| ConnErr::Other(e.to_string()))?;
+    let tcp = {
+        let _g = rt.enter();
+        tokio::net::TcpStream::from_std(tcp).map_err(|e| ConnErr::Other(e.to_string()))?
+    };
+    finish(site, rt, tcp)
+}
+
+fn finish(site: &Site, rt: tokio::runtime::Runtime, tcp: tokio::net::TcpStream) -> Result<(SftpConn, Vec<String>), ConnErr> {
+    let host = site.host.trim().to_string();
+    let user = site.user.trim().to_string();
 
     let id = format!("{host}:{}", site.port);
     let mut known = load_known();
@@ -115,10 +142,6 @@ pub fn connect(site: &Site, addr: SocketAddr) -> Result<(SftpConn, Vec<String>),
         ..Default::default()
     });
 
-    let tcp = rt
-        .block_on(async { tokio::time::timeout(Duration::from_secs(15), tokio::net::TcpStream::connect(addr)).await })
-        .map_err(|_| ConnErr::Unreachable(format!("Cannot connect to {host}:{}: timed out", site.port)))?
-        .map_err(|e| ConnErr::Unreachable(format!("Cannot connect to {host}:{}: {e}", site.port)))?;
     let _ = tcp.set_nodelay(true);
 
     let connected = rt.block_on(client::connect_stream(config, tcp, handler));
@@ -227,6 +250,7 @@ impl SftpConn {
                 is_link,
                 size,
                 modified: md.modified().ok(),
+                perms: md.permissions.map(|p| p & 0o7777),
             });
         }
         Ok((real, out))
@@ -276,7 +300,7 @@ impl SftpConn {
         if offset > 0 {
             rt.block_on(file.seek(SeekFrom::Start(offset)))?;
         }
-        let mut buf = vec![0u8; 256 * 1024];
+        let mut buf = vec![0u8; crate::limit::chunk(256 * 1024)];
         loop {
             if cancel.load(Ordering::Relaxed) {
                 let _ = rt.block_on(file.shutdown());
@@ -313,7 +337,7 @@ impl SftpConn {
             let end = rt.block_on(file.metadata()).map(|m| m.len()).unwrap_or(0);
             rt.block_on(file.seek(SeekFrom::Start(end)))?;
         }
-        let mut buf = vec![0u8; 256 * 1024];
+        let mut buf = vec![0u8; crate::limit::chunk(256 * 1024)];
         loop {
             if cancel.load(Ordering::Relaxed) {
                 let _ = rt.block_on(file.shutdown());
@@ -330,6 +354,26 @@ impl SftpConn {
         }
         rt.block_on(file.shutdown())?;
         Ok(true)
+    }
+
+    pub fn mtime(&mut self, path: &str) -> Option<SystemTime> {
+        self.rt.block_on(self.sftp.metadata(path)).ok()?.modified().ok()
+    }
+
+    pub fn set_mtime(&mut self, path: &str, t: SystemTime) -> RResult<()> {
+        let secs = t.duration_since(UNIX_EPOCH).map(|d| d.as_secs() as u32).unwrap_or(0);
+        let attrs = FileAttributes { mtime: Some(secs), atime: Some(secs), ..FileAttributes::empty() };
+        Ok(self.rt.block_on(self.sftp.set_metadata(path, attrs))?)
+    }
+
+    pub fn chmod(&mut self, path: &str, mode: u32) -> RResult<()> {
+        let attrs = FileAttributes { permissions: Some(mode & 0o7777), ..FileAttributes::empty() };
+        Ok(self.rt.block_on(self.sftp.set_metadata(path, attrs))?)
+    }
+
+    pub fn noop(&mut self) -> RResult<()> {
+        self.rt.block_on(self.sftp.canonicalize("."))?;
+        Ok(())
     }
 
     pub fn quit(self) {

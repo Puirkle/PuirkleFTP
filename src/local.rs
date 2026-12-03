@@ -22,6 +22,7 @@ pub fn list_local(path: &Path) -> io::Result<Vec<FileEntry>> {
             is_link,
             size: if md.is_dir() { 0 } else { md.len() },
             modified: md.modified().ok(),
+            perms: None,
         });
     }
     Ok(out)

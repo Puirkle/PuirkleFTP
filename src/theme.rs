@@ -102,3 +102,9 @@ pub fn app_icon(server: bool) -> egui::IconData {
     }
     egui::IconData { rgba, width: N, height: N }
 }
+
+/// A small coloured circle (drawn, so it never shows as a missing-font box).
+pub fn status_dot(ui: &mut eframe::egui::Ui, color: eframe::egui::Color32) {
+    let (rect, _) = ui.allocate_exact_size(eframe::egui::vec2(10.0, 10.0), eframe::egui::Sense::hover());
+    ui.painter().circle_filled(rect.center(), 4.0, color);
+}

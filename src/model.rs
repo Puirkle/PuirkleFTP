@@ -66,6 +66,9 @@ pub struct Site {
     /// SFTP only: private key file to log in with (password is used as its passphrase).
     #[serde(default)]
     pub key_file: String,
+    /// FTP only: use active mode (the server connects back to us) instead of passive.
+    #[serde(default)]
+    pub active_mode: bool,
 }
 
 /// What to do when the target of a transfer already exists.
@@ -112,6 +115,7 @@ impl Default for Site {
             remote_dir: String::new(),
             local_dir: String::new(),
             key_file: String::new(),
+            active_mode: false,
         }
     }
 }
@@ -176,6 +180,8 @@ pub struct FileEntry {
     pub is_link: bool,
     pub size: u64,
     pub modified: Option<SystemTime>,
+    /// Unix permission bits (e.g. 0o755) when the server tells us.
+    pub perms: Option<u32>,
 }
 
 impl FileEntry {
@@ -188,6 +194,48 @@ impl FileEntry {
             "📄"
         }
     }
+}
+
+/// Unix permissions as text, like `rwxr-xr-x`.
+pub fn perms_text(p: u32) -> String {
+    let mut s = String::with_capacity(9);
+    for shift in [6, 3, 0] {
+        let b = (p >> shift) & 7;
+        s.push(if b & 4 != 0 { 'r' } else { '-' });
+        s.push(if b & 2 != 0 { 'w' } else { '-' });
+        s.push(if b & 1 != 0 { 'x' } else { '-' });
+    }
+    s
+}
+
+/// Optional proxy used for every connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ProxyKind {
+    #[default]
+    None,
+    Socks5,
+    Http,
+}
+
+impl ProxyKind {
+    pub const ALL: [ProxyKind; 3] = [ProxyKind::None, ProxyKind::Socks5, ProxyKind::Http];
+    pub fn label(self) -> &'static str {
+        match self {
+            ProxyKind::None => "No proxy",
+            ProxyKind::Socks5 => "SOCKS5",
+            ProxyKind::Http => "HTTP (CONNECT)",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Proxy {
+    pub kind: ProxyKind,
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub password: String,
 }
 
 pub fn human_size(bytes: u64) -> String {

@@ -1,6 +1,6 @@
 [package]
 name = "puirkle-ftp"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "PuirkleFTP - a simple, friendly FTP / FTPS / SFTP client and FTP server"
 
@@ -32,6 +32,14 @@ sha2 = "0.10"
 getrandom = "0.2"
 # Auto-update
 ureq = { version = "2", features = ["json"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.7"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading"] }
+
+# suppaftp 6.3 with a fix for active-mode FTP on Windows (see vendor/suppaftp/PUIRKLE.md).
+[patch.crates-io]
+suppaftp = { path = "vendor/suppaftp" }
 
 [profile.release]
 opt-level = 3

@@ -46,6 +46,14 @@ pub struct Settings {
     pub show_log: bool,
     pub show_trees: bool,
     pub check_updates: bool,
+    /// Files copied at the same time, per server tab (1–10).
+    pub parallel: usize,
+    /// Download / upload speed limits in KB/s (0 = no limit).
+    pub limit_down_kb: u64,
+    pub limit_up_kb: u64,
+    /// Give copied files the same "modified" date as the original.
+    pub preserve_times: bool,
+    pub proxy: crate::model::Proxy,
 }
 
 impl Default for Settings {
@@ -55,12 +63,22 @@ impl Default for Settings {
             show_log: true,
             show_trees: true,
             check_updates: true,
+            parallel: 2,
+            limit_down_kb: 0,
+            limit_up_kb: 0,
+            preserve_times: true,
+            proxy: crate::model::Proxy { port: 1080, ..Default::default() },
         }
     }
 }
 
 fn settings_file() -> Option<PathBuf> {
-    dirs::config_dir().map(|d| d.join("PuirkleFTP").join("settings.json"))
+    config_path("settings.json")
+}
+
+/// A file in PuirkleFTP's config folder (%APPDATA%\PuirkleFTP on Windows).
+pub fn config_path(name: &str) -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("PuirkleFTP").join(name))
 }
 
 pub fn load_settings() -> Settings {

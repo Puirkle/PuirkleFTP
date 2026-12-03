@@ -1,6 +1,6 @@
 //! The PuirkleFTP window: quick-connect bar, two file panes, transfer queue and log.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -13,11 +13,10 @@ use eframe::egui::{
 use egui_extras::{Column, TableBuilder};
 
 use crate::ftp::{
-    self, BrowseCmd, BrowseEvent, Direction, ExistsAnswer, Job, TransferCmd, TransferEvent,
-    TransferHandle,
+    self, BrowseCmd, BrowseEvent, Direction, ExistsAnswer, Job, TransferEvent, TransferPool, TransferShared,
 };
 use crate::local;
-use crate::model::{format_time, human_size, ExistsAction, FileEntry, Protocol, Site};
+use crate::model::{format_time, human_size, perms_text, ExistsAction, FileEntry, Protocol, ProxyKind, Site};
 use crate::sites::{self, Settings};
 use crate::theme::*;
 use crate::update::Updater;
@@ -61,6 +60,7 @@ struct EditWatch {
 }
 
 struct AskState {
+    ask: u64,
     id: u64,
     direction: Direction,
     target: String,
@@ -84,6 +84,8 @@ enum PaneAction {
     Refresh,
     /// Open with the default program (remote files are downloaded to a temp folder first).
     View(usize),
+    /// Change permissions of the selected server files.
+    Chmod,
 }
 
 enum Dialog {
@@ -92,6 +94,8 @@ enum Dialog {
     Delete { side: Side, items: Vec<(String, bool)> },
     /// An opened remote file was changed locally: upload it back?
     Reupload { watch: usize },
+    /// Change Unix permissions on the server.
+    Chmod { items: Vec<(String, bool)>, mode: u32, text: String, recursive: bool },
     About,
 }
 
@@ -106,6 +110,10 @@ enum QStatus {
 
 struct QueueItem {
     id: u64,
+    /// The server tab that runs it.
+    tab: u64,
+    /// The server it belongs to (to reconnect when retrying after a restart).
+    site: Option<Site>,
     direction: Direction,
     name: String,
     local: PathBuf,
@@ -246,26 +254,29 @@ impl Pane {
 }
 
 // ---------------------------------------------------------------------------
-// The app
+// One server tab: its own connection, workers and server-side pane
 // ---------------------------------------------------------------------------
 
-pub struct PuirkleApp {
+struct SearchState {
+    pattern: String,
+    root: String,
+    results: Vec<(String, FileEntry)>,
+    running: bool,
+    searched: usize,
+    cancel: Arc<AtomicBool>,
+}
+
+struct Tab {
+    id: u64,
     // Quick connect form
     form: Site,
     port_text: String,
-    show_password: bool,
 
     conn: ConnState,
     active_site: Option<Site>,
     browse_tx: Sender<BrowseCmd>,
     browse_rx: Receiver<BrowseEvent>,
-    xfer: TransferHandle,
-
-    local_path: PathBuf,
-    local: Pane,
-    drives: Vec<String>,
-    local_tree: HashMap<PathBuf, Vec<String>>,
-    reveal_local: bool,
+    pool: TransferPool,
 
     remote_path: String,
     remote_home: Option<String>,
@@ -275,13 +286,97 @@ pub struct PuirkleApp {
     remote_peeking: HashSet<String>,
     reveal_remote: bool,
 
+    /// Synchronized browsing: (local base, remote base).
+    sync: Option<(PathBuf, String)>,
+    /// The user opened a server folder; follow on this computer when it arrives.
+    sync_follow: bool,
+    search: Option<SearchState>,
+}
+
+impl Tab {
+    fn new(id: u64, ctx: &egui::Context, shared: &Arc<TransferShared>) -> Self {
+        let (browse_tx, browse_rx) = ftp::spawn_browse(ctx.clone());
+        Tab {
+            id,
+            form: Site::default(),
+            port_text: "21".into(),
+            conn: ConnState::Disconnected,
+            active_site: None,
+            browse_tx,
+            browse_rx,
+            pool: TransferPool::new(shared.clone()),
+            remote_path: "/".into(),
+            remote_home: None,
+            remote: Pane::default(),
+            remote_loading: false,
+            remote_tree: HashMap::new(),
+            remote_peeking: HashSet::new(),
+            reveal_remote: false,
+            sync: None,
+            sync_follow: false,
+            search: None,
+        }
+    }
+
+    fn title(&self) -> String {
+        match &self.active_site {
+            Some(s) if !s.name.trim().is_empty() => s.name.trim().to_string(),
+            Some(s) => s.host.clone(),
+            None => "New tab".into(),
+        }
+    }
+}
+
+/// Same server, as far as reconnecting is concerned.
+fn same_server(a: &Site, b: &Site) -> bool {
+    a.host.eq_ignore_ascii_case(&b.host) && a.port == b.port && a.user == b.user && a.protocol == b.protocol
+}
+
+/// A queue entry saved to disk so unfinished transfers survive a restart.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedItem {
+    direction: Direction,
+    name: String,
+    local: PathBuf,
+    remote: String,
+    is_dir: bool,
+    site: Site,
+}
+
+// ---------------------------------------------------------------------------
+// The app
+// ---------------------------------------------------------------------------
+
+pub struct PuirkleApp {
+    /// The tab on screen. Other tabs wait in `tabs` (its own slot is `None`).
+    t: Tab,
+    tabs: Vec<Option<Tab>>,
+    cur: usize,
+    next_tab: u64,
+    show_password: bool,
+    xfer: Arc<TransferShared>,
+    xfer_rx: Receiver<TransferEvent>,
+
+    local_path: PathBuf,
+    local: Pane,
+    drives: Vec<String>,
+    local_tree: HashMap<PathBuf, Vec<String>>,
+    reveal_local: bool,
+
+    /// Colour files that differ between the two sides.
+    compare: bool,
+    /// Editing copy of the settings while the Options window is open.
+    options: Option<Settings>,
+    queue_dirty: bool,
+    queue_saved: Instant,
+
     focus: Side,
     queue: Vec<QueueItem>,
     next_id: u64,
     log: Vec<LogLine>,
     tab: BottomTab,
     dialog: Option<Dialog>,
-    ask: Option<AskState>,
+    asks: VecDeque<AskState>,
     edits: Vec<EditWatch>,
     last_edit_check: Instant,
 
@@ -298,43 +393,37 @@ pub struct PuirkleApp {
 impl PuirkleApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         setup_style(&cc.egui_ctx);
-        let (browse_tx, browse_rx) = ftp::spawn_browse(cc.egui_ctx.clone());
-        let xfer = ftp::spawn_transfer(cc.egui_ctx.clone());
+        let (xfer, xfer_rx) = TransferShared::new(cc.egui_ctx.clone());
         let settings = sites::load_settings();
-        let _ = xfer.tx.send(TransferCmd::SetExistsAction(settings.exists_action));
 
         let start = dirs::home_dir()
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("/"));
 
         let mut app = Self {
-            form: Site::default(),
-            port_text: "21".into(),
+            t: Tab::new(1, &cc.egui_ctx, &xfer),
+            tabs: vec![None],
+            cur: 0,
+            next_tab: 1,
             show_password: false,
-            conn: ConnState::Disconnected,
-            active_site: None,
-            browse_tx,
-            browse_rx,
             xfer,
+            xfer_rx,
             local_path: start.clone(),
             local: Pane::default(),
             drives: local::drives(),
             local_tree: HashMap::new(),
             reveal_local: true,
-            remote_path: "/".into(),
-            remote_home: None,
-            remote: Pane::default(),
-            remote_loading: false,
-            remote_tree: HashMap::new(),
-            remote_peeking: HashSet::new(),
-            reveal_remote: false,
+            compare: false,
+            options: None,
+            queue_dirty: false,
+            queue_saved: Instant::now(),
             focus: Side::Local,
             queue: Vec::new(),
             next_id: 0,
             log: Vec::new(),
             tab: BottomTab::Queued,
             dialog: None,
-            ask: None,
+            asks: VecDeque::new(),
             edits: Vec::new(),
             last_edit_check: Instant::now(),
             updater: Updater::new("PuirkleFTP.exe"),
@@ -344,8 +433,10 @@ impl PuirkleApp {
             site_sel: None,
             site_edit: Site::default(),
         };
+        app.apply_settings();
         app.local_go(start);
         app.log(LogKind::Info, "Welcome to PuirkleFTP! Type a server address above and press Connect.");
+        app.load_queue();
         if app.settings.check_updates {
             app.updater.check_now(&cc.egui_ctx, false);
         }
@@ -358,8 +449,170 @@ impl PuirkleApp {
 
     fn set_exists_action(&mut self, a: ExistsAction) {
         self.settings.exists_action = a;
-        let _ = self.xfer.tx.send(TransferCmd::SetExistsAction(a));
+        self.xfer.set_exists(a);
         self.save_settings();
+    }
+
+    /// Push the current settings to the workers, speed limiters and proxy.
+    fn apply_settings(&mut self) {
+        let s = &self.settings;
+        self.xfer.set_exists(s.exists_action);
+        self.xfer.set_parallel(s.parallel);
+        self.xfer.set_preserve_times(s.preserve_times);
+        crate::limit::download().set_rate(s.limit_down_kb * 1024);
+        crate::limit::upload().set_rate(s.limit_up_kb * 1024);
+        crate::net::set_proxy(&s.proxy);
+    }
+
+    // ----- tabs ------------------------------------------------------------
+
+    fn tab_count(&self) -> usize {
+        self.tabs.len()
+    }
+
+    fn switch_tab(&mut self, i: usize) {
+        if i == self.cur || i >= self.tabs.len() {
+            return;
+        }
+        let Some(mut next) = self.tabs[i].take() else { return };
+        std::mem::swap(&mut self.t, &mut next);
+        self.tabs[self.cur] = Some(next);
+        self.cur = i;
+    }
+
+    fn new_tab(&mut self, ctx: &egui::Context) {
+        self.next_tab += 1;
+        let tab = Tab::new(self.next_tab, ctx, &self.xfer);
+        self.tabs.push(Some(tab));
+        self.switch_tab(self.tabs.len() - 1);
+    }
+
+    fn close_tab(&mut self, i: usize, ctx: &egui::Context) {
+        if i != self.cur {
+            self.switch_tab(i);
+        }
+        self.disconnect();
+        if self.tabs.len() == 1 {
+            // Last tab: keep an empty one.
+            self.next_tab += 1;
+            self.t = Tab::new(self.next_tab, ctx, &self.xfer);
+            return;
+        }
+        let to = if i + 1 < self.tabs.len() { i + 1 } else { i - 1 };
+        self.switch_tab(to);
+        self.tabs.remove(i);
+        if self.cur > i {
+            self.cur -= 1;
+        }
+    }
+
+    /// Run `f` with tab `i` as the current tab (used to process background tabs).
+    fn with_tab(&mut self, i: usize, f: impl FnOnce(&mut Self)) {
+        if i == self.cur {
+            f(self);
+            return;
+        }
+        let Some(mut other) = self.tabs[i].take() else { return };
+        std::mem::swap(&mut self.t, &mut other);
+        f(self);
+        std::mem::swap(&mut self.t, &mut other);
+        self.tabs[i] = Some(other);
+    }
+
+    /// Switch to (or open) a tab connected to `site`.
+    fn tab_for_site(&mut self, site: &Site, ctx: &egui::Context) {
+        let matches = |t: &Tab| t.conn != ConnState::Disconnected && t.active_site.as_ref().is_some_and(|s| same_server(s, site));
+        if matches(&self.t) {
+            return;
+        }
+        if let Some(i) = (0..self.tabs.len()).find(|&i| self.tabs[i].as_ref().is_some_and(matches)) {
+            self.switch_tab(i);
+            return;
+        }
+        if self.t.conn != ConnState::Disconnected {
+            self.new_tab(ctx);
+        }
+        let mut site = site.clone();
+        if site.password.is_empty() {
+            if let Some(saved) = self.sites.iter().find(|s| { let mut n = (*s).clone(); n.normalize(); same_server(&n, &site) }) {
+                site.password = saved.password.clone();
+                site.key_file = saved.key_file.clone();
+            }
+        }
+        self.connect_with(site);
+    }
+
+    // ----- saved queue ------------------------------------------------------
+
+    fn save_queue(&mut self) {
+        self.queue_dirty = false;
+        self.queue_saved = Instant::now();
+        let items: Vec<SavedItem> = self
+            .queue
+            .iter()
+            .filter(|q| !q.open_after && !matches!(q.status, QStatus::Done))
+            .filter_map(|q| {
+                let mut site = q.site.clone()?;
+                if !site.save_password {
+                    site.password.clear();
+                }
+                Some(SavedItem {
+                    direction: q.direction,
+                    name: q.name.clone(),
+                    local: q.local.clone(),
+                    remote: q.remote.clone(),
+                    is_dir: q.is_dir,
+                    site,
+                })
+            })
+            .collect();
+        if let Some(p) = sites::config_path("queue.json") {
+            if items.is_empty() {
+                let _ = std::fs::remove_file(p);
+            } else if let Ok(json) = serde_json::to_string_pretty(&items) {
+                if let Some(d) = p.parent() {
+                    let _ = std::fs::create_dir_all(d);
+                }
+                let _ = std::fs::write(p, json);
+            }
+        }
+    }
+
+    fn load_queue(&mut self) {
+        let items: Vec<SavedItem> = sites::config_path("queue.json")
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        if items.is_empty() {
+            return;
+        }
+        let n = items.len();
+        for it in items {
+            self.next_id += 1;
+            self.queue.push(QueueItem {
+                id: self.next_id,
+                tab: 0,
+                site: Some(it.site),
+                direction: it.direction,
+                name: it.name,
+                local: it.local,
+                remote: it.remote,
+                is_dir: it.is_dir,
+                open_after: false,
+                skipped: 0,
+                status: QStatus::Failed("Not finished when PuirkleFTP was closed. Click ⟳ to continue.".into()),
+                done: 0,
+                total: 0,
+                current: String::new(),
+                index: 0,
+                count: 0,
+                started: None,
+                elapsed: Duration::ZERO,
+                cancel: Arc::new(AtomicBool::new(false)),
+            });
+        }
+        self.tab = BottomTab::Failed;
+        self.log(LogKind::Info, format!("{n} transfer(s) were not finished last time. See Failed transfers → Retry all."));
     }
 
     // ----- logging -------------------------------------------------------
@@ -383,58 +636,72 @@ impl PuirkleApp {
             self.log(LogKind::Err, "Please enter a server address (host) first.");
             return;
         }
-        if self.conn != ConnState::Disconnected {
+        if self.t.conn != ConnState::Disconnected {
             self.disconnect();
         }
         if !site.local_dir.trim().is_empty() {
             self.local_go(PathBuf::from(site.local_dir.trim()));
         }
         // Reflect the parsed values back into the quick-connect bar.
-        self.form.host = site.host.clone();
-        self.form.port = site.port;
-        self.form.user = site.user.clone();
-        self.form.password = site.password.clone();
-        self.form.protocol = site.protocol;
-        self.port_text = site.port.to_string();
+        self.t.form.host = site.host.clone();
+        self.t.form.port = site.port;
+        self.t.form.user = site.user.clone();
+        self.t.form.password = site.password.clone();
+        self.t.form.protocol = site.protocol;
+        self.t.port_text = site.port.to_string();
 
-        self.conn = ConnState::Connecting;
-        self.remote_home = None;
-        self.remote_loading = true;
-        self.active_site = Some(site.clone());
-        let _ = self.browse_tx.send(BrowseCmd::Connect(site));
+        self.t.conn = ConnState::Connecting;
+        self.t.remote_home = None;
+        self.t.remote_loading = true;
+        self.t.active_site = Some(site.clone());
+        self.t.pool.set_site(Some(site.clone()));
+        let _ = self.t.browse_tx.send(BrowseCmd::Connect(site));
     }
 
     fn quick_connect(&mut self) {
-        let mut site = self.form.clone();
-        site.port = self.port_text.trim().parse().unwrap_or(site.protocol.default_port());
+        let mut site = self.t.form.clone();
+        site.port = self.t.port_text.trim().parse().unwrap_or(site.protocol.default_port());
         site.remote_dir.clear();
         site.local_dir.clear();
         self.connect_with(site);
     }
 
     fn disconnect(&mut self) {
-        for q in self.queue.iter().filter(|q| q.is_active()) {
+        let tab = self.t.id;
+        for q in self.queue.iter().filter(|q| q.is_active() && q.tab == tab) {
             q.cancel.store(true, Ordering::SeqCst);
         }
-        let _ = self.browse_tx.send(BrowseCmd::Disconnect);
-        let _ = self.xfer.tx.send(TransferCmd::SetSite(None));
-        self.conn = ConnState::Disconnected;
-        self.active_site = None;
-        self.remote.set_entries(Vec::new(), false);
-        self.remote_loading = false;
+        if let Some(s) = self.t.search.as_ref() {
+            s.cancel.store(true, Ordering::SeqCst);
+        }
+        self.t.sync = None;
+        let _ = self.t.browse_tx.send(BrowseCmd::Disconnect);
+        self.t.pool.set_site(None);
+        self.t.conn = ConnState::Disconnected;
+        self.t.active_site = None;
+        self.t.remote.set_entries(Vec::new(), false);
+        self.t.remote_loading = false;
     }
 
     // ----- events from worker threads ------------------------------------
 
     fn poll_events(&mut self) {
-        while let Ok(ev) = self.browse_rx.try_recv() {
+        for i in 0..self.tab_count() {
+            self.with_tab(i, |app| app.poll_browse());
+        }
+        self.poll_transfers();
+    }
+
+    fn poll_browse(&mut self) {
+        while let Ok(ev) = self.t.browse_rx.try_recv() {
             match ev {
                 BrowseEvent::Connected { messages } => {
-                    self.conn = ConnState::Connected;
-                    self.remote_tree.clear();
-                    self.remote_peeking.clear();
-                    self.reveal_remote = true;
+                    self.t.conn = ConnState::Connected;
+                    self.t.remote_tree.clear();
+                    self.t.remote_peeking.clear();
+                    self.t.reveal_remote = true;
                     let host = self
+                        .t
                         .active_site
                         .as_ref()
                         .map(|s| s.host.clone())
@@ -444,63 +711,80 @@ impl PuirkleApp {
                         self.log(kind, m);
                     }
                     self.log(LogKind::Ok, format!("Connected to {host}"));
-                    let _ = self
-                        .xfer.tx
-                        .send(TransferCmd::SetSite(self.active_site.clone()));
                 }
                 BrowseEvent::Disconnected => {
-                    if self.conn == ConnState::Connected {
+                    if self.t.conn == ConnState::Connected {
                         self.log(LogKind::Info, "Disconnected");
                     }
-                    self.conn = ConnState::Disconnected;
-                    self.remote_loading = false;
-                    self.remote.set_entries(Vec::new(), false);
+                    self.t.conn = ConnState::Disconnected;
+                    self.t.remote_loading = false;
+                    self.t.remote.set_entries(Vec::new(), false);
                 }
                 BrowseEvent::Listing { path, entries } => {
-                    if self.conn != ConnState::Connected {
+                    if self.t.conn != ConnState::Connected {
                         continue;
                     }
-                    self.remote_loading = false;
-                    if self.remote_home.is_none() {
-                        self.remote_home = Some(path.clone());
+                    self.t.remote_loading = false;
+                    if self.t.remote_home.is_none() {
+                        self.t.remote_home = Some(path.clone());
                     }
-                    let same = path == self.remote_path;
+                    let same = path == self.t.remote_path;
                     let dirs: Vec<String> = entries.iter().filter(|e| e.is_dir).map(|e| e.name.clone()).collect();
-                    self.remote_tree.insert(path.clone(), sorted(dirs));
+                    self.t.remote_tree.insert(path.clone(), sorted(dirs));
                     // Make sure the tree can reach this folder from "/".
                     let chain = remote_chain(&path);
                     for w in chain.windows(2) {
-                        if !self.remote_tree.contains_key(&w[0]) {
-                            self.remote_tree.insert(w[0].clone(), vec![ftp::file_name_of(&w[1])]);
-                            if self.remote_peeking.insert(w[0].clone()) {
-                                let _ = self.browse_tx.send(BrowseCmd::Peek(w[0].clone()));
+                        if !self.t.remote_tree.contains_key(&w[0]) {
+                            self.t.remote_tree.insert(w[0].clone(), vec![ftp::file_name_of(&w[1])]);
+                            if self.t.remote_peeking.insert(w[0].clone()) {
+                                let _ = self.t.browse_tx.send(BrowseCmd::Peek(w[0].clone()));
                             }
                         }
                     }
                     if !same {
-                        self.reveal_remote = true;
+                        self.t.reveal_remote = true;
                     }
-                    self.remote_path = path.clone();
-                    self.remote.path_edit = path;
-                    self.remote.set_entries(entries, same);
+                    self.t.remote_path = path.clone();
+                    self.t.remote.path_edit = path;
+                    self.t.remote.set_entries(entries, same);
+                    if std::mem::take(&mut self.t.sync_follow) {
+                        self.sync_local_to_remote();
+                    }
+                }
+                BrowseEvent::SearchHits(hits) => {
+                    if let Some(s) = self.t.search.as_mut() {
+                        s.results.extend(hits);
+                    }
+                }
+                BrowseEvent::SearchDone { searched, cancelled } => {
+                    if let Some(s) = self.t.search.as_mut() {
+                        s.running = false;
+                        s.searched = searched;
+                        let n = s.results.len();
+                        let how = if cancelled { "stopped" } else { "finished" };
+                        self.log(LogKind::Info, format!("Search {how}: {n} found in {searched} folder(s)"));
+                    }
                 }
                 BrowseEvent::Children { path, dirs } => {
-                    self.remote_peeking.remove(&path);
-                    self.remote_tree.insert(path, sorted(dirs));
+                    self.t.remote_peeking.remove(&path);
+                    self.t.remote_tree.insert(path, sorted(dirs));
                 }
                 BrowseEvent::Info(m) => self.log(LogKind::Info, m),
                 BrowseEvent::Success(m) => self.log(LogKind::Ok, m),
                 BrowseEvent::Error(e) => {
-                    self.remote_loading = false;
-                    self.remote.path_edit = self.remote_path.clone();
+                    self.t.remote_loading = false;
+                    self.t.remote.path_edit = self.t.remote_path.clone();
                     self.log(LogKind::Err, e);
                 }
             }
         }
+    }
 
+    fn poll_transfers(&mut self) {
         let mut refresh_local = false;
         let mut refresh_remote = false;
-        while let Ok(ev) = self.xfer.rx.try_recv() {
+        let tab = self.t.id;
+        while let Ok(ev) = self.xfer_rx.try_recv() {
             match ev {
                 TransferEvent::Started { id } => {
                     if let Some(q) = self.queue.iter_mut().find(|q| q.id == id) {
@@ -520,7 +804,10 @@ impl PuirkleApp {
                 TransferEvent::Finished { id, direction, files, skipped } => {
                     let mut msg = None;
                     let mut open = None;
+                    let mut here = false;
+                    self.queue_dirty = true;
                     if let Some(q) = self.queue.iter_mut().find(|q| q.id == id) {
+                        here = q.tab == tab;
                         q.status = QStatus::Done;
                         q.done = q.total;
                         q.skipped = skipped;
@@ -548,13 +835,14 @@ impl PuirkleApp {
                         self.open_edited(local, remote, name);
                     } else {
                         match direction {
-                            Direction::Upload => refresh_remote = true,
+                            Direction::Upload => refresh_remote |= here,
                             Direction::Download => refresh_local = true,
                         }
                     }
                 }
-                TransferEvent::AskExists { id, direction, target, source_size, target_size } => {
-                    self.ask = Some(AskState {
+                TransferEvent::AskExists { ask, id, direction, target, source_size, target_size } => {
+                    self.asks.push_back(AskState {
+                        ask,
                         id,
                         direction,
                         target,
@@ -564,12 +852,14 @@ impl PuirkleApp {
                         always: false,
                     });
                 }
+                TransferEvent::AskClosed { ask } => self.asks.retain(|a| a.ask != ask),
                 TransferEvent::ExistsDefaultChanged(a) => {
                     self.settings.exists_action = a;
                     self.save_settings();
                     self.log(LogKind::Info, format!("From now on, existing files: {}", a.label()));
                 }
                 TransferEvent::Failed { id, error } => {
+                    self.queue_dirty = true;
                     let mut name = String::new();
                     if let Some(q) = self.queue.iter_mut().find(|q| q.id == id) {
                         q.status = QStatus::Failed(error.clone());
@@ -580,17 +870,16 @@ impl PuirkleApp {
                     self.tab = BottomTab::Failed;
                 }
                 TransferEvent::Cancelled { id } => {
+                    self.queue_dirty = true;
                     if let Some(q) = self.queue.iter_mut().find(|q| q.id == id) {
                         q.status = QStatus::Cancelled;
                     }
-                    if self.ask.as_ref().is_some_and(|a| a.id == id) {
-                        self.ask = None;
-                    }
+                    self.asks.retain(|a| a.id != id);
                 }
             }
         }
         // Refresh once the last pending job of that kind is done.
-        let pending = |d: Direction| self.queue.iter().any(|q| q.is_active() && q.direction == d);
+        let pending = |d: Direction| self.queue.iter().any(|q| q.is_active() && q.direction == d && (d == Direction::Download || q.tab == tab));
         let (dl_pending, ul_pending) = (pending(Direction::Download), pending(Direction::Upload));
         if refresh_local && !dl_pending {
             self.refresh(Side::Local);
@@ -605,14 +894,14 @@ impl PuirkleApp {
     fn pane(&self, side: Side) -> &Pane {
         match side {
             Side::Local => &self.local,
-            Side::Remote => &self.remote,
+            Side::Remote => &self.t.remote,
         }
     }
 
     fn pane_mut(&mut self, side: Side) -> &mut Pane {
         match side {
             Side::Local => &mut self.local,
-            Side::Remote => &mut self.remote,
+            Side::Remote => &mut self.t.remote,
         }
     }
 
@@ -637,17 +926,82 @@ impl PuirkleApp {
     }
 
     fn remote_go(&mut self, path: String) {
-        if self.conn != ConnState::Connected {
+        if self.t.conn != ConnState::Connected {
             return;
         }
-        self.remote_loading = true;
-        let _ = self.browse_tx.send(BrowseCmd::List(path));
+        self.t.remote_loading = true;
+        let _ = self.t.browse_tx.send(BrowseCmd::List(path));
+    }
+
+    /// Navigation started by the user (keeps synchronized browsing in step).
+    fn user_go_local(&mut self, p: PathBuf) {
+        self.local_go(p);
+        let Some((bl, br)) = self.t.sync.clone() else { return };
+        if self.t.conn != ConnState::Connected {
+            return;
+        }
+        match self.local_path.strip_prefix(&bl) {
+            Ok(rel) => {
+                let mut r = br;
+                for c in rel.components() {
+                    r = ftp::join_remote(&r, &c.as_os_str().to_string_lossy());
+                }
+                if r != self.t.remote_path {
+                    self.remote_go(r);
+                }
+            }
+            Err(_) => self.log(LogKind::Info, "Synchronized browsing: this folder is outside the synchronized folders."),
+        }
+    }
+
+    fn user_go_remote(&mut self, p: String) {
+        self.t.sync_follow = self.t.sync.is_some();
+        self.remote_go(p);
+    }
+
+    /// After a server folder opened with synchronized browsing on: open the matching local folder.
+    fn sync_local_to_remote(&mut self) {
+        let Some((bl, br)) = self.t.sync.clone() else { return };
+        let rp = self.t.remote_path.clone();
+        let base = format!("{}/", br.trim_end_matches('/'));
+        let rel = if rp == br { Some("") } else { rp.strip_prefix(base.as_str()) };
+        match rel {
+            Some(rel) => {
+                let mut l = bl;
+                for part in rel.split('/').filter(|x| !x.is_empty()) {
+                    l.push(part);
+                }
+                if l != self.local_path {
+                    if l.is_dir() {
+                        self.local_go(l);
+                    } else {
+                        self.log(LogKind::Info, format!("Synchronized browsing: {} does not exist on this computer.", l.display()));
+                    }
+                }
+            }
+            None => self.log(LogKind::Info, "Synchronized browsing: this folder is outside the synchronized folders."),
+        }
+    }
+
+    fn toggle_sync(&mut self) {
+        if self.t.sync.is_some() {
+            self.t.sync = None;
+            self.log(LogKind::Info, "Synchronized browsing is off.");
+        } else if self.t.conn == ConnState::Connected {
+            self.t.sync = Some((self.local_path.clone(), self.t.remote_path.clone()));
+            self.log(
+                LogKind::Info,
+                format!("Synchronized browsing: {} ⇄ {}", self.local_path.display(), self.t.remote_path),
+            );
+        } else {
+            self.log(LogKind::Info, "Connect to a server first.");
+        }
     }
 
     fn refresh(&mut self, side: Side) {
         match side {
             Side::Local => self.local_go(self.local_path.clone()),
-            Side::Remote => self.remote_go(self.remote_path.clone()),
+            Side::Remote => self.remote_go(self.t.remote_path.clone()),
         }
     }
 
@@ -655,12 +1009,12 @@ impl PuirkleApp {
         match side {
             Side::Local => {
                 if let Some(p) = self.local_path.parent() {
-                    self.local_go(p.to_path_buf());
+                    self.user_go_local(p.to_path_buf());
                 }
             }
             Side::Remote => {
-                if let Some(p) = ftp::parent_remote(&self.remote_path) {
-                    self.remote_go(p);
+                if let Some(p) = ftp::parent_remote(&self.t.remote_path) {
+                    self.user_go_remote(p);
                 }
             }
         }
@@ -670,7 +1024,7 @@ impl PuirkleApp {
         match side {
             Side::Local => self.local_path.parent().is_some(),
             Side::Remote => {
-                self.conn == ConnState::Connected && ftp::parent_remote(&self.remote_path).is_some()
+                self.t.conn == ConnState::Connected && ftp::parent_remote(&self.t.remote_path).is_some()
             }
         }
     }
@@ -693,8 +1047,11 @@ impl PuirkleApp {
         self.next_id += 1;
         let id = self.next_id;
         let cancel = Arc::new(AtomicBool::new(false));
+        self.queue_dirty = true;
         self.queue.push(QueueItem {
             id,
+            tab: self.t.id,
+            site: self.t.active_site.clone(),
             direction,
             name,
             local: local.clone(),
@@ -712,7 +1069,7 @@ impl PuirkleApp {
             elapsed: Duration::ZERO,
             cancel: cancel.clone(),
         });
-        let _ = self.xfer.tx.send(TransferCmd::Run(Job {
+        self.t.pool.run(Job {
             id,
             direction,
             local,
@@ -720,15 +1077,25 @@ impl PuirkleApp {
             is_dir,
             force_overwrite: open_after,
             cancel,
-        }));
+        });
         self.tab = BottomTab::Queued;
     }
 
     /// Put failed or cancelled transfers back in the queue.
-    fn retry(&mut self, ids: Vec<u64>) {
+    fn retry(&mut self, ids: Vec<u64>, ctx: &egui::Context) {
         for id in ids {
             let Some(pos) = self.queue.iter().position(|q| q.id == id) else { continue };
             let q = self.queue.remove(pos);
+            // Run it on a tab connected to the same server (open one if needed).
+            match q.site.clone() {
+                Some(site) => self.tab_for_site(&site, ctx),
+                None if self.t.conn == ConnState::Disconnected => {
+                    self.log(LogKind::Err, format!("Connect to the server first to retry {}.", q.name));
+                    self.queue.insert(pos, q);
+                    continue;
+                }
+                None => {}
+            }
             self.enqueue_full(q.direction, q.local, q.remote, q.is_dir, q.name, q.open_after);
         }
     }
@@ -741,7 +1108,7 @@ impl PuirkleApp {
             self.log(LogKind::Err, format!("Cannot create temp folder: {err}"));
             return;
         }
-        let remote = ftp::join_remote(&self.remote_path, &e.name);
+        let remote = ftp::join_remote(&self.t.remote_path, &e.name);
         self.log(LogKind::Info, format!("Opening {} …", e.name));
         self.enqueue_full(Direction::Download, dir.join(&e.name), remote, false, e.name.clone(), true);
     }
@@ -780,7 +1147,7 @@ impl PuirkleApp {
 
     fn enqueue_entry(&mut self, from: Side, e: &FileEntry) {
         let local = self.local_path.join(&e.name);
-        let remote = ftp::join_remote(&self.remote_path, &e.name);
+        let remote = ftp::join_remote(&self.t.remote_path, &e.name);
         let direction = match from {
             Side::Local => Direction::Upload,
             Side::Remote => Direction::Download,
@@ -789,7 +1156,7 @@ impl PuirkleApp {
     }
 
     fn transfer_selected(&mut self, from: Side) {
-        if self.conn != ConnState::Connected {
+        if self.t.conn != ConnState::Connected {
             self.log(LogKind::Err, "Connect to a server first.");
             return;
         }
@@ -804,7 +1171,7 @@ impl PuirkleApp {
     }
 
     fn upload_paths(&mut self, paths: Vec<PathBuf>) {
-        if self.conn != ConnState::Connected {
+        if self.t.conn != ConnState::Connected {
             self.log(LogKind::Err, "Connect to a server first, then drop files to upload them.");
             return;
         }
@@ -813,7 +1180,7 @@ impl PuirkleApp {
                 continue;
             };
             let is_dir = p.is_dir();
-            let remote = ftp::join_remote(&self.remote_path, &name);
+            let remote = ftp::join_remote(&self.t.remote_path, &name);
             self.enqueue(Direction::Upload, p, remote, is_dir, name);
         }
     }
@@ -821,7 +1188,7 @@ impl PuirkleApp {
     // ----- actions from panes -------------------------------------------
 
     fn handle_action(&mut self, side: Side, action: PaneAction) {
-        if side == Side::Remote && self.conn != ConnState::Connected {
+        if side == Side::Remote && self.t.conn != ConnState::Connected {
             return;
         }
         match action {
@@ -832,13 +1199,13 @@ impl PuirkleApp {
                 let enterable = e.is_dir || (side == Side::Remote && e.is_link);
                 if enterable {
                     match side {
-                        Side::Local => self.local_go(self.local_path.join(&e.name)),
+                        Side::Local => self.user_go_local(self.local_path.join(&e.name)),
                         Side::Remote => {
-                            let p = ftp::join_remote(&self.remote_path, &e.name);
-                            self.remote_go(p);
+                            let p = ftp::join_remote(&self.t.remote_path, &e.name);
+                            self.user_go_remote(p);
                         }
                     }
-                } else if self.conn == ConnState::Connected {
+                } else if self.t.conn == ConnState::Connected {
                     self.enqueue_entry(side, &e);
                 } else {
                     self.log(LogKind::Info, "Connect to a server to upload this file.");
@@ -886,6 +1253,19 @@ impl PuirkleApp {
                     Side::Remote => {}
                 }
             }
+            PaneAction::Chmod => {
+                let sel = self.t.remote.selected();
+                if sel.is_empty() || side != Side::Remote {
+                    return;
+                }
+                let mode = sel[0].perms.unwrap_or(if sel[0].is_dir { 0o755 } else { 0o644 });
+                self.dialog = Some(Dialog::Chmod {
+                    items: sel.iter().map(|e| (ftp::join_remote(&self.t.remote_path, &e.name), e.is_dir)).collect(),
+                    mode,
+                    text: format!("{mode:03o}"),
+                    recursive: false,
+                });
+            }
         }
     }
 
@@ -913,8 +1293,8 @@ impl PuirkleApp {
                         self.refresh(Side::Local);
                     }
                     Side::Remote => {
-                        let p = ftp::join_remote(&self.remote_path, &name);
-                        let _ = self.browse_tx.send(BrowseCmd::Mkdir(p));
+                        let p = ftp::join_remote(&self.t.remote_path, &name);
+                        let _ = self.t.browse_tx.send(BrowseCmd::Mkdir(p));
                     }
                 }
             }
@@ -933,9 +1313,9 @@ impl PuirkleApp {
                         self.refresh(Side::Local);
                     }
                     Side::Remote => {
-                        let _ = self.browse_tx.send(BrowseCmd::Rename {
-                            from: ftp::join_remote(&self.remote_path, &old),
-                            to: ftp::join_remote(&self.remote_path, &new),
+                        let _ = self.t.browse_tx.send(BrowseCmd::Rename {
+                            from: ftp::join_remote(&self.t.remote_path, &old),
+                            to: ftp::join_remote(&self.t.remote_path, &new),
                         });
                     }
                 }
@@ -954,20 +1334,23 @@ impl PuirkleApp {
                 Side::Remote => {
                     let list = items
                         .into_iter()
-                        .map(|(n, d)| (ftp::join_remote(&self.remote_path, &n), d))
+                        .map(|(n, d)| (ftp::join_remote(&self.t.remote_path, &n), d))
                         .collect();
-                    let _ = self.browse_tx.send(BrowseCmd::Delete(list));
+                    let _ = self.t.browse_tx.send(BrowseCmd::Delete(list));
                 }
             },
             Dialog::Reupload { watch } => {
                 if let Some(w) = self.edits.get(watch) {
                     let (local, remote, name) = (w.local.clone(), w.remote.clone(), w.name.clone());
-                    if self.conn == ConnState::Connected {
+                    if self.t.conn == ConnState::Connected {
                         self.enqueue_full(Direction::Upload, local, remote, false, name, true);
                     } else {
                         self.log(LogKind::Err, format!("Reconnect to upload {name}."));
                     }
                 }
+            }
+            Dialog::Chmod { items, mode, recursive, .. } => {
+                let _ = self.t.browse_tx.send(BrowseCmd::Chmod { items, mode, recursive });
             }
             Dialog::About => {}
         }
@@ -976,7 +1359,16 @@ impl PuirkleApp {
     // ----- keyboard ------------------------------------------------------
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        if self.dialog.is_some() || self.ask.is_some() || ctx.wants_keyboard_input() {
+        let (new_tab, close_tab) = ctx.input(|i| {
+            (i.modifiers.command && i.key_pressed(Key::T), i.modifiers.command && i.key_pressed(Key::W))
+        });
+        if new_tab {
+            self.new_tab(ctx);
+        }
+        if close_tab {
+            self.close_tab(self.cur, ctx);
+        }
+        if self.dialog.is_some() || !self.asks.is_empty() || ctx.wants_keyboard_input() {
             return;
         }
         let side = self.focus;
@@ -1029,6 +1421,20 @@ impl PuirkleApp {
                             ui.close_menu();
                         }
                         ui.separator();
+                        if ui.button("➕ New tab            Ctrl+T").clicked() {
+                            self.new_tab(ctx);
+                            ui.close_menu();
+                        }
+                        if ui.button("Close tab           Ctrl+W").clicked() {
+                            self.close_tab(self.cur, ctx);
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button("⚙ Options…").clicked() {
+                            self.options = Some(self.settings.clone());
+                            ui.close_menu();
+                        }
+                        ui.separator();
                         if ui.button("Exit").clicked() {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
@@ -1038,6 +1444,17 @@ impl PuirkleApp {
                         changed |= ui.checkbox(&mut self.settings.show_trees, "Folder trees").changed();
                         if changed {
                             self.save_settings();
+                        }
+                        ui.separator();
+                        ui.checkbox(&mut self.compare, "Compare folders")
+                            .on_hover_text("Yellow: only on this side · Red: size differs · Green: newer than the other side");
+                        let mut sync = self.t.sync.is_some();
+                        if ui
+                            .checkbox(&mut sync, "Synchronized browsing")
+                            .on_hover_text("Opening a folder on one side opens the same folder on the other side")
+                            .changed()
+                        {
+                            self.toggle_sync();
                         }
                         ui.separator();
                         if ui.button("⟳ Refresh both sides   F5").clicked() {
@@ -1062,7 +1479,11 @@ impl PuirkleApp {
                             .map(|q| q.id)
                             .collect();
                         if ui.add_enabled(!failed.is_empty(), egui::Button::new("⟳ Retry failed transfers")).clicked() {
-                            self.retry(failed);
+                            self.retry(failed, ctx);
+                            ui.close_menu();
+                        }
+                        if ui.button("⚙ Speed limits and parallel transfers…").clicked() {
+                            self.options = Some(self.settings.clone());
                             ui.close_menu();
                         }
                         if ui.button("Cancel all transfers").clicked() {
@@ -1074,18 +1495,31 @@ impl PuirkleApp {
                     });
                     ui.menu_button("Server", |ui| {
                         if ui
-                            .add_enabled(self.active_site.is_some() || !self.form.host.is_empty(), egui::Button::new("Reconnect"))
+                            .add_enabled(self.t.active_site.is_some() || !self.t.form.host.is_empty(), egui::Button::new("Reconnect"))
                             .clicked()
                         {
-                            let site = self.active_site.clone();
+                            let site = self.t.active_site.clone();
                             match site {
                                 Some(s) => self.connect_with(s),
                                 None => self.quick_connect(),
                             }
                             ui.close_menu();
                         }
-                        if ui.add_enabled(self.conn != ConnState::Disconnected, egui::Button::new("Disconnect")).clicked() {
+                        if ui.add_enabled(self.t.conn != ConnState::Disconnected, egui::Button::new("Disconnect")).clicked() {
                             self.disconnect();
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        let connected = self.t.conn == ConnState::Connected;
+                        if ui.add_enabled(connected, egui::Button::new("🔍 Search files on the server…")).clicked() {
+                            self.open_search();
+                            ui.close_menu();
+                        }
+                        if ui
+                            .add_enabled(connected && !self.t.remote.sel.is_empty(), egui::Button::new("🔒 File permissions…"))
+                            .clicked()
+                        {
+                            self.handle_action(Side::Remote, PaneAction::Chmod);
                             ui.close_menu();
                         }
                     });
@@ -1121,28 +1555,28 @@ impl PuirkleApp {
                     ui.label(RichText::new("PuirkleFTP").size(18.0).strong().color(ACCENT));
                     ui.add_space(12.0);
 
-                    let editable = self.conn == ConnState::Disconnected;
+                    let editable = self.t.conn == ConnState::Disconnected;
                     let mut submit = false;
                     ui.add_enabled_ui(editable, |ui| {
                         ui.label("Host");
                         let r = ui.add(
-                            egui::TextEdit::singleline(&mut self.form.host)
+                            egui::TextEdit::singleline(&mut self.t.form.host)
                                 .hint_text("ftp.example.com or sftp://host")
-                                .desired_width(170.0),
+                                .desired_width(150.0),
                         );
                         submit |= r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                         ui.label("User");
                         let r = ui.add(
-                            egui::TextEdit::singleline(&mut self.form.user)
+                            egui::TextEdit::singleline(&mut self.t.form.user)
                                 .hint_text("anonymous")
-                                .desired_width(110.0),
+                                .desired_width(95.0),
                         );
                         submit |= r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                         ui.label("Password");
                         let r = ui.add(
-                            egui::TextEdit::singleline(&mut self.form.password)
+                            egui::TextEdit::singleline(&mut self.t.form.password)
                                 .password(!self.show_password)
-                                .desired_width(110.0),
+                                .desired_width(95.0),
                         );
                         submit |= r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                         if ui
@@ -1153,27 +1587,27 @@ impl PuirkleApp {
                             self.show_password = !self.show_password;
                         }
                         ui.label("Port");
-                        let r = ui.add(egui::TextEdit::singleline(&mut self.port_text).desired_width(44.0));
+                        let r = ui.add(egui::TextEdit::singleline(&mut self.t.port_text).desired_width(44.0));
                         submit |= r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                        let before = self.form.protocol;
+                        let before = self.t.form.protocol;
                         egui::ComboBox::from_id_salt("protocol")
-                            .selected_text(self.form.protocol.label())
+                            .selected_text(self.t.form.protocol.label())
                             .width(120.0)
                             .show_ui(ui, |ui| {
                                 for p in Protocol::ALL {
-                                    ui.selectable_value(&mut self.form.protocol, p, p.label());
+                                    ui.selectable_value(&mut self.t.form.protocol, p, p.label());
                                 }
                             });
                         // Switch between the usual ports (21 / 22) when the protocol changes.
-                        if before != self.form.protocol && self.port_text.trim() == before.default_port().to_string() {
-                            self.port_text = self.form.protocol.default_port().to_string();
+                        if before != self.t.form.protocol && self.t.port_text.trim() == before.default_port().to_string() {
+                            self.t.port_text = self.t.form.protocol.default_port().to_string();
                         }
                     });
                     if submit && editable {
                         self.quick_connect();
                     }
 
-                    match self.conn {
+                    match self.t.conn {
                         ConnState::Disconnected => {
                             if ui.add(accent_button("⚡ Connect")).clicked() {
                                 self.quick_connect();
@@ -1197,6 +1631,13 @@ impl PuirkleApp {
                     if ui.button("📒 Sites").on_hover_text("Saved servers").clicked() {
                         self.show_sites = !self.show_sites;
                     }
+                    if ui
+                        .button("➕ Tab")
+                        .on_hover_text("Connect to another server at the same time, in a new tab (Ctrl+T)")
+                        .clicked()
+                    {
+                        self.new_tab(ctx);
+                    }
                 });
             });
     }
@@ -1212,11 +1653,11 @@ impl PuirkleApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    let (color, text) = match self.conn {
+                    let (color, text) = match self.t.conn {
                         ConnState::Disconnected => (MUTED, "Not connected".to_string()),
                         ConnState::Connecting => (WARN, "Connecting…".to_string()),
                         ConnState::Connected => {
-                            let s = self.active_site.as_ref();
+                            let s = self.t.active_site.as_ref();
                             (
                                 OK,
                                 format!(
@@ -1227,7 +1668,7 @@ impl PuirkleApp {
                             )
                         }
                     };
-                    ui.label(RichText::new("●").color(color));
+                    status_dot(ui, color);
                     ui.label(RichText::new(text).color(color));
                     ui.separator();
                     let active: Vec<&QueueItem> = self.queue.iter().filter(|q| q.is_active()).collect();
@@ -1254,8 +1695,8 @@ impl PuirkleApp {
         }
         egui::TopBottomPanel::top("message_log")
             .resizable(true)
-            .default_height(96.0)
-            .min_height(48.0)
+            .default_height(58.0)
+            .min_height(36.0)
             .frame(egui::Frame::none().fill(DEEP_BG).inner_margin(egui::Margin::symmetric(10.0, 4.0)))
             .show(ctx, |ui| {
                 self.log_ui(ui);
@@ -1265,8 +1706,8 @@ impl PuirkleApp {
     fn bottom_panel(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("queue")
             .resizable(true)
-            .default_height(190.0)
-            .min_height(90.0)
+            .default_height(150.0)
+            .min_height(80.0)
             .show(ctx, |ui| {
                 ui.add_space(4.0);
                 let queued = self.queue.iter().filter(|q| q.is_active()).count();
@@ -1302,9 +1743,10 @@ impl PuirkleApp {
                         BottomTab::Failed => {
                             if ui.add_enabled(!failed.is_empty(), egui::Button::new("Clear")).clicked() {
                                 self.queue.retain(|q| !matches!(q.status, QStatus::Failed(_) | QStatus::Cancelled));
+                                self.queue_dirty = true;
                             }
                             if ui.add_enabled(!failed.is_empty(), accent_button("⟳ Retry all")).clicked() {
-                                self.retry(failed.clone());
+                                self.retry(failed.clone(), ctx);
                                 self.tab = BottomTab::Queued;
                             }
                         }
@@ -1450,9 +1892,11 @@ impl PuirkleApp {
             });
         if let Some(id) = remove {
             self.queue.retain(|q| q.id != id);
+            self.queue_dirty = true;
         }
         if let Some(id) = retry {
-            self.retry(vec![id]);
+            let ctx = ui.ctx().clone();
+            self.retry(vec![id], &ctx);
         }
     }
 
@@ -1474,7 +1918,7 @@ impl PuirkleApp {
 
     fn pane_ui(&mut self, ui: &mut egui::Ui, side: Side) {
         let pane_rect = ui.max_rect();
-        let connected = self.conn == ConnState::Connected;
+        let connected = self.t.conn == ConnState::Connected;
         let focused = self.focus == side;
         let mut action: Option<PaneAction> = None;
         let mut nav_local: Option<PathBuf> = None;
@@ -1499,7 +1943,7 @@ impl PuirkleApp {
                         Side::Local => ("💻", "This computer".to_string()),
                         Side::Remote => (
                             "🌐",
-                            match (&self.conn, &self.active_site) {
+                            match (&self.t.conn, &self.t.active_site) {
                                 (ConnState::Connected, Some(s)) => format!("Server · {}", s.host),
                                 _ => "Server".to_string(),
                             },
@@ -1510,7 +1954,7 @@ impl PuirkleApp {
                         if side == Side::Local || connected {
                             ui.label(RichText::new(self.pane(side).summary()).color(MUTED).small());
                         }
-                        if side == Side::Remote && self.remote_loading {
+                        if side == Side::Remote && self.t.remote_loading {
                             ui.spinner();
                         }
                     });
@@ -1530,11 +1974,17 @@ impl PuirkleApp {
                         if ui.button("🏠").on_hover_text("Home folder").clicked() {
                             match side {
                                 Side::Local => nav_local = dirs::home_dir(),
-                                Side::Remote => nav_remote = self.remote_home.clone(),
+                                Side::Remote => nav_remote = self.t.remote_home.clone(),
                             }
                         }
                         if ui.button("⟳").on_hover_text("Refresh (F5)").clicked() {
                             action = Some(PaneAction::Refresh);
+                        }
+                        if side == Side::Remote && ui.button("🔍").on_hover_text("Search files on the server").clicked() {
+                            self.open_search();
+                        }
+                        if side == Side::Remote && self.t.sync.is_some() {
+                            ui.label(RichText::new("⇄").color(ACCENT)).on_hover_text("Synchronized browsing is on");
                         }
                         if side == Side::Local && self.drives.len() > 1 {
                             let cur = self.local_path.display().to_string();
@@ -1578,7 +2028,7 @@ impl PuirkleApp {
                 ui.add_space(2.0);
 
                 if self.settings.show_trees && (side == Side::Local || connected) {
-                    let tree_h = ((ui.available_height() - 52.0) * 0.34).clamp(60.0, 240.0);
+                    let tree_h = ((ui.available_height() - 52.0) * 0.28).clamp(50.0, 180.0);
                     egui::Frame::none()
                         .fill(DEEP_BG)
                         .rounding(6.0)
@@ -1611,7 +2061,7 @@ impl PuirkleApp {
                             .layout(Layout::top_down(Align::Center)),
                     );
                     child.add_space(table_h * 0.3);
-                    match self.conn {
+                    match self.t.conn {
                         ConnState::Connecting => {
                             child.spinner();
                             child.label(RichText::new("Connecting…").color(WARN));
@@ -1631,10 +2081,19 @@ impl PuirkleApp {
                     }
                 } else {
                     let has_parent = self.has_parent(side);
+                    let marks = if self.compare && connected {
+                        let other = match side {
+                            Side::Local => &self.t.remote,
+                            Side::Remote => &self.local,
+                        };
+                        compare_marks(self.pane(side), other)
+                    } else {
+                        Vec::new()
+                    };
                     let pane = self.pane_mut(side);
                     let a = ui
                         .push_id(("table", side as u8), |ui| {
-                            file_table(ui, pane, side, has_parent, table_h, connected)
+                            file_table(ui, pane, side, has_parent, table_h, connected, &marks)
                         })
                         .inner;
                     if a.is_some() {
@@ -1695,10 +2154,10 @@ impl PuirkleApp {
         }
 
         if let Some(p) = nav_local {
-            self.local_go(p);
+            self.user_go_local(p);
         }
         if let Some(p) = nav_remote {
-            self.remote_go(p);
+            self.user_go_remote(p);
         }
         if let Some(a) = action {
             self.handle_action(side, a);
@@ -1708,7 +2167,8 @@ impl PuirkleApp {
     // ----- UI: "target file already exists" (like FileZilla) --------------
 
     fn ask_ui(&mut self, ctx: &egui::Context) {
-        let Some(ask) = self.ask.as_mut() else { return };
+        let waiting = self.asks.len();
+        let Some(ask) = self.asks.front_mut() else { return };
         let mut answer: Option<Option<ExistsAction>> = None;
         egui::Window::new("Target file already exists")
             .collapsible(false)
@@ -1720,6 +2180,9 @@ impl PuirkleApp {
                     Direction::Download => ("on this computer", "Server file"),
                     Direction::Upload => ("on the server", "Your file"),
                 };
+                if waiting > 1 {
+                    ui.label(RichText::new(format!("{} questions waiting", waiting)).small().color(MUTED));
+                }
                 ui.label(format!("This file already exists {where_}:"));
                 ui.label(RichText::new(&ask.target).strong());
                 ui.add_space(6.0);
@@ -1754,10 +2217,16 @@ impl PuirkleApp {
                 });
             });
         let Some(answer) = answer else { return };
-        let ask = self.ask.take().expect("ask present");
+        let ask = self.asks.pop_front().expect("ask present");
         match answer {
             Some(action) => {
-                let _ = self.xfer.answer.send(ExistsAnswer { action, always: ask.always });
+                self.xfer.answer(ask.ask, ExistsAnswer { action, always: ask.always });
+                if ask.always {
+                    // The other waiting questions get the same answer.
+                    for other in self.asks.drain(..) {
+                        self.xfer.answer(other.ask, ExistsAnswer { action, always: false });
+                    }
+                }
             }
             None => {
                 if let Some(q) = self.queue.iter().find(|q| q.id == ask.id) {
@@ -1784,13 +2253,13 @@ impl PuirkleApp {
     }
 
     fn remote_tree_ui(&mut self, ui: &mut egui::Ui, nav: &mut Option<String>) {
-        let reveal = std::mem::take(&mut self.reveal_remote);
-        let current = self.remote_path.clone();
+        let reveal = std::mem::take(&mut self.t.reveal_remote);
+        let current = self.t.remote_path.clone();
         let mut need = Vec::new();
-        remote_node(ui, &self.remote_tree, "/", "/", &current, reveal, nav, &mut need);
+        remote_node(ui, &self.t.remote_tree, "/", "/", &current, reveal, nav, &mut need);
         for p in need {
-            if self.remote_peeking.insert(p.clone()) {
-                let _ = self.browse_tx.send(BrowseCmd::Peek(p));
+            if self.t.remote_peeking.insert(p.clone()) {
+                let _ = self.t.browse_tx.send(BrowseCmd::Peek(p));
             }
         }
     }
@@ -1806,6 +2275,7 @@ impl PuirkleApp {
             Dialog::Rename { .. } => "✏ Rename",
             Dialog::Delete { .. } => "🗑 Delete",
             Dialog::Reupload { .. } => "File changed",
+            Dialog::Chmod { .. } => "🔒 File permissions",
             Dialog::About => "About PuirkleFTP",
         };
         let mut result: Option<bool> = None;
@@ -1837,6 +2307,45 @@ impl PuirkleApp {
                         if let Some(w) = self.edits.get(*watch) {
                             ui.label(format!("\"{}\" was changed on this computer.", w.name));
                             ui.label(format!("Upload it back to {} ?", w.remote));
+                        }
+                    }
+                    Dialog::Chmod { items, mode, text, recursive } => {
+                        if let [(p, _)] = items.as_slice() {
+                            ui.label(format!("Permissions of {}", ftp::file_name_of(p)));
+                        } else {
+                            ui.label(format!("Permissions of {} items", items.len()));
+                        }
+                        ui.add_space(6.0);
+                        egui::Grid::new("chmod").num_columns(4).spacing([18.0, 6.0]).show(ui, |ui| {
+                            ui.label("");
+                            for h in ["Read", "Write", "Run / open"] {
+                                ui.label(RichText::new(h).color(MUTED));
+                            }
+                            ui.end_row();
+                            for (who, shift) in [("Owner", 6u32), ("Group", 3), ("Everyone", 0)] {
+                                ui.label(who);
+                                for bit in [4u32, 2, 1] {
+                                    let mask = bit << shift;
+                                    let mut on = *mode & mask != 0;
+                                    if ui.checkbox(&mut on, "").changed() {
+                                        *mode = if on { *mode | mask } else { *mode & !mask };
+                                        *text = format!("{:03o}", *mode);
+                                    }
+                                }
+                                ui.end_row();
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Number:");
+                            if ui.add(egui::TextEdit::singleline(text).desired_width(50.0)).changed() {
+                                if let Ok(m) = u32::from_str_radix(text.trim(), 8) {
+                                    *mode = m & 0o7777;
+                                }
+                            }
+                            ui.label(RichText::new(perms_text(*mode)).monospace().color(MUTED));
+                        });
+                        if items.iter().any(|(_, d)| *d) {
+                            ui.checkbox(recursive, "Also change everything inside the folders");
                         }
                     }
                     Dialog::About => {
@@ -1876,6 +2385,7 @@ impl PuirkleApp {
                         Dialog::NewFolder { .. } => ("Create", ACCENT),
                         Dialog::Rename { .. } => ("Rename", ACCENT),
                         Dialog::Reupload { .. } => ("Upload", ACCENT),
+                        Dialog::Chmod { .. } => ("Apply", ACCENT),
                         Dialog::About => ("OK", ACCENT),
                     };
                     if ui
@@ -2028,6 +2538,15 @@ impl PuirkleApp {
                                     });
                                     ui.end_row();
                                 }
+                                if s.protocol != Protocol::Sftp {
+                                    ui.label("Transfer mode");
+                                    ui.horizontal(|ui| {
+                                        ui.radio_value(&mut s.active_mode, false, "Passive (recommended)");
+                                        ui.radio_value(&mut s.active_mode, true, "Active")
+                                            .on_hover_text("The server connects back to this PC. Only use it if passive mode does not work.");
+                                    });
+                                    ui.end_row();
+                                }
                                 ui.label("Server folder");
                                 ui.add(egui::TextEdit::singleline(&mut s.remote_dir).hint_text("(default)").desired_width(260.0));
                                 ui.end_row();
@@ -2065,8 +2584,8 @@ impl PuirkleApp {
         }
         if from_quick {
             self.site_sel = None;
-            let mut s = self.form.clone();
-            s.port = self.port_text.trim().parse().unwrap_or(s.protocol.default_port());
+            let mut s = self.t.form.clone();
+            s.port = self.t.port_text.trim().parse().unwrap_or(s.protocol.default_port());
             s.normalize();
             s.name = s.host.clone();
             self.site_edit = s;
@@ -2114,6 +2633,281 @@ impl PuirkleApp {
         }
     }
 
+    // ----- UI: server tabs ---------------------------------------------------
+
+    fn tab_bar(&mut self, ui: &mut egui::Ui) {
+        let mut pick = None;
+        let mut close = None;
+        let mut add = false;
+        ui.horizontal(|ui| {
+            for i in 0..self.tabs.len() {
+                let t = if i == self.cur { &self.t } else { self.tabs[i].as_ref().expect("tab") };
+                let dot = match t.conn {
+                    ConnState::Connected => OK,
+                    ConnState::Connecting => WARN,
+                    ConnState::Disconnected => MUTED,
+                };
+                let busy = self.queue.iter().filter(|q| q.tab == t.id && q.is_active()).count();
+                let mut label = format!("🌐 {}", t.title());
+                if busy > 0 {
+                    label.push_str(&format!("  ({busy})"));
+                }
+                let selected = i == self.cur;
+                egui::Frame::none()
+                    .fill(if selected { Color32::from_rgb(44, 40, 64) } else { Color32::from_rgb(28, 26, 40) })
+                    .rounding(egui::Rounding { nw: 6.0, ne: 6.0, sw: 0.0, se: 0.0 })
+                    .inner_margin(egui::Margin::symmetric(8.0, 3.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let text = RichText::new(label).color(if selected { Color32::WHITE } else { dot });
+                            if ui.add(egui::Label::new(text).sense(Sense::click())).clicked() {
+                                pick = Some(i);
+                            }
+                            if self.tabs.len() > 1 && ui.small_button("✖").on_hover_text("Close tab").clicked() {
+                                close = Some(i);
+                            }
+                        });
+                    });
+            }
+            if ui.button("➕").on_hover_text("New tab: connect to another server (Ctrl+T)").clicked() {
+                add = true;
+            }
+        });
+        let ctx = ui.ctx().clone();
+        if let Some(i) = close {
+            self.close_tab(i, &ctx);
+        } else if let Some(i) = pick {
+            self.switch_tab(i);
+        }
+        if add {
+            self.new_tab(&ctx);
+        }
+    }
+
+    // ----- UI: search on the server -------------------------------------------
+
+    fn open_search(&mut self) {
+        if self.t.conn != ConnState::Connected {
+            return;
+        }
+        let root = self.t.remote_path.clone();
+        match self.t.search.as_mut() {
+            Some(s) if !s.running => s.root = root,
+            Some(_) => {}
+            None => {
+                self.t.search = Some(SearchState {
+                    pattern: String::new(),
+                    root,
+                    results: Vec::new(),
+                    running: false,
+                    searched: 0,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                })
+            }
+        }
+    }
+
+    fn search_ui(&mut self, ctx: &egui::Context) {
+        let Some(st) = self.t.search.as_mut() else { return };
+        let mut open = true;
+        let mut start = false;
+        let mut goto: Option<String> = None;
+        let mut download: Vec<(String, FileEntry)> = Vec::new();
+        egui::Window::new("🔍 Search files on the server")
+            .open(&mut open)
+            .default_width(640.0)
+            .default_height(380.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Name");
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut st.pattern)
+                            .hint_text("e.g. report  or  *.jpg")
+                            .desired_width(220.0),
+                    );
+                    if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        start = true;
+                    }
+                    ui.label("in");
+                    ui.add_enabled(!st.running, egui::TextEdit::singleline(&mut st.root).desired_width(200.0));
+                    if st.running {
+                        ui.spinner();
+                        if ui.button("Stop").clicked() {
+                            st.cancel.store(true, Ordering::SeqCst);
+                        }
+                    } else if ui.add(accent_button("Search")).clicked() {
+                        start = true;
+                    }
+                });
+                ui.label(
+                    RichText::new("Searches every folder below the start folder. Use * and ? as wildcards.")
+                        .small()
+                        .color(MUTED),
+                );
+                ui.separator();
+                if st.results.is_empty() {
+                    let text = if st.running { "Searching…" } else { "No results yet." };
+                    ui.label(RichText::new(text).color(MUTED));
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{} found", st.results.len()));
+                        if !st.running && st.searched > 0 {
+                            ui.label(RichText::new(format!("in {} folder(s)", st.searched)).color(MUTED));
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("⬇ Download all").on_hover_text("Into the folder open on this computer").clicked() {
+                                download = st.results.clone();
+                            }
+                        });
+                    });
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                        for (path, e) in &st.results {
+                            ui.horizontal(|ui| {
+                                ui.label(e.icon());
+                                ui.add_sized(
+                                    [ui.available_width() - 240.0, 18.0],
+                                    egui::Label::new(path.as_str()).wrap_mode(TextWrapMode::Truncate),
+                                )
+                                .on_hover_text(path.as_str());
+                                ui.add_sized(
+                                    [70.0, 18.0],
+                                    egui::Label::new(RichText::new(if e.is_dir { String::new() } else { human_size(e.size) }).color(MUTED)),
+                                );
+                                if ui.small_button("📂 Show").on_hover_text("Open its folder").clicked() {
+                                    goto = Some(if e.is_dir { path.clone() } else { ftp::parent_remote(path).unwrap_or_else(|| "/".into()) });
+                                }
+                                if ui.small_button("⬇").on_hover_text("Download").clicked() {
+                                    download.push((path.clone(), e.clone()));
+                                }
+                            });
+                        }
+                    });
+                }
+            });
+        if start && !st.running && !st.pattern.trim().is_empty() {
+            st.results.clear();
+            st.running = true;
+            st.searched = 0;
+            st.cancel = Arc::new(AtomicBool::new(false));
+            let root = if st.root.trim().is_empty() { "/".to_string() } else { st.root.trim().to_string() };
+            let _ = self.t.browse_tx.send(BrowseCmd::Search {
+                root,
+                pattern: st.pattern.trim().to_string(),
+                cancel: st.cancel.clone(),
+            });
+        }
+        if !open {
+            if let Some(s) = self.t.search.take() {
+                s.cancel.store(true, Ordering::SeqCst);
+            }
+        }
+        if let Some(p) = goto {
+            self.user_go_remote(p);
+        }
+        for (path, e) in download {
+            self.enqueue(Direction::Download, self.local_path.join(&e.name), path, e.is_dir, e.name.clone());
+        }
+    }
+
+    // ----- UI: options ----------------------------------------------------------
+
+    fn options_ui(&mut self, ctx: &egui::Context) {
+        let Some(o) = self.options.as_mut() else { return };
+        let mut open = true;
+        let mut save = false;
+        let mut cancel = false;
+        egui::Window::new("⚙ Options")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(460.0)
+            .show(ctx, |ui| {
+                ui.label(RichText::new("Transfers").strong());
+                egui::Grid::new("opt_xfer").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                    ui.label("Files at the same time");
+                    ui.add(egui::Slider::new(&mut o.parallel, 1..=10))
+                        .on_hover_text("Per server tab. Each one uses its own connection; some servers limit how many you may open.");
+                    ui.end_row();
+                    ui.label("Download speed limit");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut o.limit_down_kb).range(0..=10_000_000).suffix(" KB/s"));
+                        ui.label(RichText::new("0 = no limit").small().color(MUTED));
+                    });
+                    ui.end_row();
+                    ui.label("Upload speed limit");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut o.limit_up_kb).range(0..=10_000_000).suffix(" KB/s"));
+                        ui.label(RichText::new("0 = no limit").small().color(MUTED));
+                    });
+                    ui.end_row();
+                    ui.label("");
+                    ui.checkbox(&mut o.preserve_times, "Keep the original \"modified\" date of copied files")
+                        .on_hover_text("Uploads need a server that supports MFMT (most do) or SFTP.");
+                    ui.end_row();
+                });
+                ui.add_space(8.0);
+                ui.separator();
+                ui.label(RichText::new("Proxy").strong());
+                egui::Grid::new("opt_proxy").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                    ui.label("Type");
+                    egui::ComboBox::from_id_salt("proxy_kind")
+                        .selected_text(o.proxy.kind.label())
+                        .show_ui(ui, |ui| {
+                            for k in ProxyKind::ALL {
+                                ui.selectable_value(&mut o.proxy.kind, k, k.label());
+                            }
+                        });
+                    ui.end_row();
+                    let on = o.proxy.kind != ProxyKind::None;
+                    ui.label("Proxy server");
+                    ui.add_enabled_ui(on, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::TextEdit::singleline(&mut o.proxy.host).hint_text("proxy.example.com").desired_width(200.0));
+                            ui.label("Port");
+                            ui.add(egui::DragValue::new(&mut o.proxy.port).range(1..=65535));
+                        });
+                    });
+                    ui.end_row();
+                    ui.label("User (optional)");
+                    ui.add_enabled(on, egui::TextEdit::singleline(&mut o.proxy.user).desired_width(200.0));
+                    ui.end_row();
+                    ui.label("Password");
+                    ui.add_enabled(on, egui::TextEdit::singleline(&mut o.proxy.password).password(true).desired_width(200.0));
+                    ui.end_row();
+                });
+                if o.proxy.kind != ProxyKind::None {
+                    ui.label(
+                        RichText::new("All connections go through the proxy. FTP uses passive mode through a proxy. The proxy password is saved as plain text.")
+                            .small()
+                            .color(MUTED),
+                    );
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.add(accent_button("Save")).clicked() {
+                        save = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if save {
+            if let Some(o) = self.options.take() {
+                let proxy_changed = o.proxy != self.settings.proxy;
+                self.settings = o;
+                self.apply_settings();
+                self.save_settings();
+                self.log(LogKind::Ok, "Options saved.");
+                if proxy_changed {
+                    self.log(LogKind::Info, "The proxy setting applies to new connections. Reconnect to use it.");
+                }
+            }
+        } else if cancel || !open {
+            self.options = None;
+        }
+    }
+
     // ----- drag & drop extras ---------------------------------------------
 
     fn os_drops(&mut self, ctx: &egui::Context) {
@@ -2126,8 +2920,8 @@ impl PuirkleApp {
             let screen = ctx.screen_rect();
             let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop_overlay")));
             painter.rect_filled(screen, 0.0, Color32::from_black_alpha(170));
-            let text = if self.conn == ConnState::Connected {
-                format!("Drop to upload to  {}", self.remote_path)
+            let text = if self.t.conn == ConnState::Connected {
+                format!("Drop to upload to  {}", self.t.remote_path)
             } else {
                 "Connect to a server first to upload files".to_string()
             };
@@ -2180,6 +2974,10 @@ impl eframe::App for PuirkleApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(Color32::from_rgb(19, 18, 26)).inner_margin(8.0))
             .show(ctx, |ui| {
+                if self.tabs.len() > 1 {
+                    self.tab_bar(ui);
+                    ui.add_space(4.0);
+                }
                 ui.columns(2, |cols| {
                     self.pane_ui(&mut cols[0], Side::Local);
                     self.pane_ui(&mut cols[1], Side::Remote);
@@ -2187,6 +2985,8 @@ impl eframe::App for PuirkleApp {
             });
 
         self.sites_ui(ctx);
+        self.search_ui(ctx);
+        self.options_ui(ctx);
         self.ask_ui(ctx);
         self.dialog_ui(ctx);
         self.drag_ghost(ctx);
@@ -2195,6 +2995,13 @@ impl eframe::App for PuirkleApp {
         if self.queue.iter().any(|q| q.status == QStatus::Running) {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
+        if self.queue_dirty && self.queue_saved.elapsed() > Duration::from_secs(2) {
+            self.save_queue();
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_queue();
     }
 }
 
@@ -2209,6 +3016,7 @@ fn file_table(
     has_parent: bool,
     height: f32,
     connected: bool,
+    marks: &[Option<Color32>],
 ) -> Option<PaneAction> {
     let mods = ui.input(|i| i.modifiers);
     let filter = pane.filter.trim().to_lowercase();
@@ -2279,22 +3087,21 @@ fn file_table(
                 }
                 let pos = r - offset;
                 let idx = visible[pos];
-                let (name, icon, is_dir, size, modified) = {
+                let (name, icon, is_dir, size, modified, perms) = {
                     let e = &pane.entries[idx];
-                    (e.name.clone(), e.icon(), e.is_dir, e.size, e.modified)
+                    (e.name.clone(), e.icon(), e.is_dir, e.size, e.modified, e.perms)
                 };
+                let mark = marks.get(idx).copied().flatten();
                 row.set_selected(pane.sel.contains(&idx));
                 row.col(|ui| {
                     let color = if is_dir { DIR_COLOR } else { ui.visuals().text_color() };
                     ui.label(RichText::new(icon).color(color));
-                    ui.add(
-                        egui::Label::new(RichText::new(&name).color(if is_dir {
-                            Color32::from_rgb(240, 236, 255)
-                        } else {
-                            ui.visuals().text_color()
-                        }))
-                        .wrap_mode(TextWrapMode::Truncate),
-                    );
+                    let color = match mark {
+                        Some(c) => c,
+                        None if is_dir => Color32::from_rgb(240, 236, 255),
+                        None => ui.visuals().text_color(),
+                    };
+                    ui.add(egui::Label::new(RichText::new(&name).color(color)).wrap_mode(TextWrapMode::Truncate));
                 });
                 row.col(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2308,6 +3115,10 @@ fn file_table(
                 });
 
                 let resp = row.response();
+                let resp = match perms {
+                    Some(p) => resp.on_hover_text(format!("{}  ({p:03o})", perms_text(p))),
+                    None => resp,
+                };
                 if resp.clicked() {
                     if mods.command {
                         if !pane.sel.remove(&idx) {
@@ -2374,6 +3185,10 @@ fn file_table(
                         action = Some(PaneAction::Delete);
                         ui.close_menu();
                     }
+                    if side == Side::Remote && ui.button("🔒  File permissions…").clicked() {
+                        action = Some(PaneAction::Chmod);
+                        ui.close_menu();
+                    }
                     ui.separator();
                     if ui.button("📁  New folder").clicked() {
                         action = Some(PaneAction::NewFolder);
@@ -2402,6 +3217,25 @@ fn file_table(
 // ---------------------------------------------------------------------------
 // Small helpers
 // ---------------------------------------------------------------------------
+
+/// Colours for "Compare folders": only on this side, size differs, or newer here.
+fn compare_marks(this: &Pane, other: &Pane) -> Vec<Option<Color32>> {
+    let others: HashMap<&str, &FileEntry> = other.entries.iter().map(|e| (e.name.as_str(), e)).collect();
+    this.entries
+        .iter()
+        .map(|e| match others.get(e.name.as_str()) {
+            None => Some(WARN),
+            Some(o) if o.is_dir != e.is_dir => Some(WARN),
+            Some(_) if e.is_dir => None,
+            Some(o) if o.size != e.size => Some(ERR),
+            Some(o) => match (e.modified, o.modified) {
+                // Allow a minute of slack: many servers list times without seconds.
+                (Some(a), Some(b)) if a > b + Duration::from_secs(60) => Some(OK),
+                _ => None,
+            },
+        })
+        .collect()
+}
 
 /// Second click on the same row within 450 ms counts as a double-click.
 fn is_double_click(last: &mut Option<(usize, Instant)>, row: usize) -> bool {

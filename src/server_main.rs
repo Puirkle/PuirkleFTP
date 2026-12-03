@@ -13,9 +13,14 @@ Usage:
   PuirkleFTP-Server                     open the window
   PuirkleFTP-Server --headless          run the server without a window (Ctrl+C to stop)
   PuirkleFTP-Server --set-user NAME PASSWORD FOLDER [--read-only]
-                                        add or update a user, then exit
+                                        add or update a user (FOLDER is shown as \"/\"), then exit
+  PuirkleFTP-Server --install-service   install and start the Windows service (needs admin)
+  PuirkleFTP-Server --uninstall-service stop and remove the Windows service (needs admin)
+  PuirkleFTP-Server --start-service     start the installed Windows service (needs admin)
+  PuirkleFTP-Server --stop-service      stop the Windows service (needs admin)
+  PuirkleFTP-Server --service           used by Windows to run the service
 
-Settings live in %APPDATA%\\PuirkleFTP\\server.json
+Settings live in %ProgramData%\\PuirkleFTP\\server.json
 (set PUIRKLE_SERVER_DIR to use another folder).";
 
 fn main() -> eframe::Result<()> {
@@ -28,28 +33,43 @@ fn main() -> eframe::Result<()> {
         }
         Some("--set-user") => {
             attach_console();
-            std::process::exit(match set_user(&args[1..]) {
-                Ok(m) => {
-                    println!("{m}");
-                    0
-                }
-                Err(e) => {
-                    eprintln!("{e}");
-                    1
-                }
-            });
+            finish(set_user(&args[1..]), false);
         }
         Some("--headless") => {
             attach_console();
             headless();
             return Ok(());
         }
+        Some("--service") => {
+            if let Err(e) = server::service::run_dispatcher() {
+                attach_console();
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+        Some("--install-service") => {
+            attach_console();
+            finish(server::service::install(), true);
+        }
+        Some("--uninstall-service") => {
+            attach_console();
+            finish(server::service::uninstall(), true);
+        }
+        Some("--start-service") => {
+            attach_console();
+            finish(server::service::start_service(), true);
+        }
+        Some("--stop-service") => {
+            attach_console();
+            finish(server::service::stop_service(), true);
+        }
         _ => {}
     }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("PuirkleFTP Server")
-            .with_inner_size([1100.0, 660.0])
+            .with_inner_size([1060.0, 600.0])
             .with_min_inner_size([760.0, 480.0])
             .with_icon(theme::app_icon(true)),
         ..Default::default()
@@ -59,6 +79,29 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| Ok(Box::new(server::ui::ServerApp::new(cc)))),
     )
+}
+
+/// Print the result and exit. `for_window` also leaves it in a file, because the
+/// window starts service commands elevated and cannot see their console.
+fn finish(r: Result<String, String>, for_window: bool) -> ! {
+    if for_window {
+        let line = match &r {
+            Ok(m) => format!("ok\n{m}"),
+            Err(e) => format!("error\n{e}"),
+        };
+        let _ = std::fs::create_dir_all(server::config::config_dir());
+        let _ = std::fs::write(server::service::result_file(), line);
+    }
+    match r {
+        Ok(m) => {
+            println!("{m}");
+            std::process::exit(0)
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1)
+        }
+    }
 }
 
 /// Release builds have no console window; reuse the one we were started from.
@@ -76,6 +119,7 @@ fn attach_console() {
 }
 
 fn set_user(args: &[String]) -> Result<String, String> {
+    use server::config::Mount;
     let [name, password, folder, rest @ ..] = args else {
         return Err("Usage: --set-user NAME PASSWORD FOLDER [--read-only]".into());
     };
@@ -87,11 +131,16 @@ fn set_user(args: &[String]) -> Result<String, String> {
     let pos = cfg.users.iter().position(|u| u.name.eq_ignore_ascii_case(name));
     let mut u = pos.map(|i| cfg.users[i].clone()).unwrap_or_default();
     u.name = name.clone();
-    u.home = home;
     u.enabled = true;
-    u.can_read = true;
-    u.can_write = !read_only;
-    u.can_delete = !read_only;
+    let root = Mount {
+        virtual_path: "/".into(),
+        real_path: home,
+        can_read: true,
+        can_write: !read_only,
+        can_delete: !read_only,
+    };
+    u.mounts.retain(|m| server::config::normalize_vpath(&m.virtual_path).as_deref() != Some("/"));
+    u.mounts.insert(0, root);
     u.set_password(password);
     match pos {
         Some(i) => cfg.users[i] = u,
@@ -101,26 +150,25 @@ fn set_user(args: &[String]) -> Result<String, String> {
     Ok(format!("Saved user {name}"))
 }
 
+/// Run without a window until Ctrl+C (or the console closes).
 fn headless() {
-    use server::ftpd::LogKind;
-    let cfg = server::config::ServerConfig::load();
-    let (tx, rx) = std::sync::mpsc::channel();
-    let handle = match server::ftpd::start(cfg, tx, || {}) {
-        Ok(h) => h,
-        Err(e) => {
-            eprintln!("{e}");
-            std::process::exit(1);
+    use std::sync::atomic::AtomicBool;
+    static STOP: AtomicBool = AtomicBool::new(false);
+    #[cfg(windows)]
+    {
+        extern "system" fn on_ctrl(_kind: u32) -> i32 {
+            STOP.store(true, std::sync::atomic::Ordering::SeqCst);
+            // Give the loop time to stop cleanly before Windows ends the process.
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            1
         }
-    };
-    let _keep = handle;
-    for ev in rx {
-        let kind = match ev.kind {
-            LogKind::Info => "   ",
-            LogKind::Ok => "OK ",
-            LogKind::Err => "ERR",
-            LogKind::Cmd => ">  ",
-        };
-        let who = if ev.who.is_empty() { String::new() } else { format!(" [{}]", ev.who) };
-        println!("{} {kind} #{}{who} {}", ev.time, ev.session, ev.text);
+        extern "system" {
+            fn SetConsoleCtrlHandler(handler: Option<extern "system" fn(u32) -> i32>, add: i32) -> i32;
+        }
+        unsafe {
+            SetConsoleCtrlHandler(Some(on_ctrl), 1);
+        }
     }
+    println!("Settings folder: {}", server::config::config_dir().display());
+    server::runner::run(&STOP, true);
 }

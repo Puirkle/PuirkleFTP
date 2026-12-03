@@ -3,13 +3,16 @@
 use std::net::{IpAddr, UdpSocket};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, Align, Color32, Layout, RichText, TextWrapMode};
 
-use super::config::{self, ServerConfig, TlsMode, User};
-use super::ftpd::{self, LogEvent, LogKind, ServerHandle};
+use super::config::{self, normalize_vpath, Group, Mount, ServerConfig, TlsMode, User};
+use super::ftpd::{self, LogEvent, LogKind, ServerHandle, SessionView};
 use super::human_size;
+use super::ipfilter::IpRule;
+use super::runner::{self, Status};
+use super::service::{self, SvcState};
 use crate::theme::*;
 use crate::update::Updater;
 
@@ -17,6 +20,7 @@ use crate::update::Updater;
 enum Tab {
     Dashboard,
     Users,
+    Groups,
     Settings,
 }
 
@@ -36,11 +40,24 @@ pub struct ServerApp {
     user_edit: User,
     new_password: String,
     show_new_password: bool,
+    group_sel: Option<usize>,
+    group_edit: Group,
+    new_allow: String,
+    new_deny: String,
     error: Option<String>,
     lan_ip: Option<IpAddr>,
     fingerprint: Option<String>,
     speed: (Instant, u64, u64, f64, f64),
     updater: Updater,
+    /// The Windows service, checked every couple of seconds.
+    svc: SvcState,
+    svc_checked: Instant,
+    /// What the running service reports (status.json) and its log (server.log).
+    svc_status: Option<Status>,
+    svc_log: Vec<LogEvent>,
+    svc_read: Instant,
+    /// An elevated helper we started: its flag and when.
+    svc_action: Option<(String, SystemTime)>,
 }
 
 fn lan_ip() -> Option<IpAddr> {
@@ -58,6 +75,139 @@ fn fmt_age(d: Duration) -> String {
         format!("{}m {:02}s", s / 60, s % 60)
     } else {
         format!("{s}s")
+    }
+}
+
+fn log_event(kind: LogKind, text: impl Into<String>) -> LogEvent {
+    LogEvent {
+        time: chrono::Local::now().format("%H:%M:%S").to_string(),
+        session: 0,
+        who: String::new(),
+        kind,
+        text: text.into(),
+    }
+}
+
+/// A "KB/s" number field where 0 means "no limit".
+fn speed_field(ui: &mut egui::Ui, value: &mut u64) {
+    ui.add(egui::DragValue::new(value).range(0..=10_000_000).suffix(" KB/s"));
+}
+
+/// Table of folders (where they appear, the folder on this PC, and what is allowed).
+fn mounts_editor(ui: &mut egui::Ui, id: &str, mounts: &mut Vec<Mount>) {
+    let mut remove = None;
+    egui::Frame::none().fill(PANE_BG).rounding(6.0).inner_margin(8.0).show(ui, |ui| {
+        if mounts.is_empty() {
+            ui.label(RichText::new("No folders yet. Click ➕ Add folder.").color(MUTED));
+        } else {
+            egui::Grid::new(id).num_columns(6).spacing([10.0, 6.0]).show(ui, |ui| {
+                ui.label(RichText::new("Shown as").strong())
+                    .on_hover_text("Where the folder appears: \"/\" is the top level, \"/shared\" is a folder called shared.");
+                ui.label(RichText::new("Folder on this PC").strong());
+                ui.label(RichText::new("Download").strong()).on_hover_text("Download files and see folders");
+                ui.label(RichText::new("Upload").strong()).on_hover_text("Upload files, make folders, rename");
+                ui.label(RichText::new("Delete").strong()).on_hover_text("Delete and overwrite files");
+                ui.label("");
+                ui.end_row();
+                for (i, m) in mounts.iter_mut().enumerate() {
+                    ui.add(egui::TextEdit::singleline(&mut m.virtual_path).hint_text("/").desired_width(110.0));
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut m.real_path).hint_text("C:\\Folder").desired_width(230.0));
+                        if ui.button("Browse…").clicked() {
+                            let mut d = rfd::FileDialog::new().set_title("Folder to share");
+                            if !m.real_path.is_empty() {
+                                d = d.set_directory(&m.real_path);
+                            }
+                            if let Some(p) = d.pick_folder() {
+                                m.real_path = p.display().to_string();
+                            }
+                        }
+                    });
+                    ui.checkbox(&mut m.can_read, "");
+                    ui.checkbox(&mut m.can_write, "");
+                    ui.checkbox(&mut m.can_delete, "");
+                    if ui.small_button("🗑").on_hover_text("Remove this folder").clicked() {
+                        remove = Some(i);
+                    }
+                    ui.end_row();
+                }
+            });
+        }
+        if ui.button("➕ Add folder").clicked() {
+            let vp = if mounts.is_empty() { "/".to_string() } else { format!("/folder{}", mounts.len() + 1) };
+            mounts.push(Mount { virtual_path: vp, can_delete: true, ..Mount::default() });
+        }
+    });
+    if let Some(i) = remove {
+        mounts.remove(i);
+    }
+    let mut seen: Vec<String> = Vec::new();
+    for m in mounts.iter() {
+        match normalize_vpath(&m.virtual_path) {
+            None => {
+                ui.label(RichText::new(format!("⚠ \"{}\" is not a valid name (no .., \\ or :).", m.virtual_path)).color(WARN));
+            }
+            Some(vp) => {
+                if seen.iter().any(|s| s.eq_ignore_ascii_case(&vp)) {
+                    ui.label(RichText::new(format!("⚠ Two folders are shown as \"{vp}\"; only the first is used.")).color(WARN));
+                }
+                seen.push(vp);
+            }
+        }
+        if m.real_path.trim().is_empty() {
+            ui.label(RichText::new("⚠ Pick a folder on this PC for every row.").color(WARN));
+        } else if !PathBuf::from(&m.real_path).is_dir() {
+            ui.label(RichText::new(format!("⚠ This folder does not exist: {}", m.real_path)).color(WARN));
+        }
+    }
+}
+
+/// Clean up folder rows before saving. Returns an error for names that cannot be used.
+fn clean_mounts(mounts: &mut Vec<Mount>) -> Result<(), String> {
+    for m in mounts.iter_mut() {
+        m.real_path = m.real_path.trim().to_string();
+        m.virtual_path = normalize_vpath(&m.virtual_path)
+            .ok_or_else(|| format!("\"{}\" cannot be used as a folder name (no .., \\ or :).", m.virtual_path))?;
+    }
+    mounts.retain(|m| !m.real_path.is_empty());
+    Ok(())
+}
+
+/// An editable list of IP addresses / ranges.
+fn ip_list_editor(ui: &mut egui::Ui, id: &str, list: &mut Vec<String>, new_entry: &mut String) {
+    let mut remove = None;
+    ui.vertical(|ui| {
+        for (i, ip) in list.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(ip).monospace());
+                if IpRule::parse(ip).is_none() {
+                    ui.label(RichText::new("⚠ not valid, ignored").color(WARN));
+                }
+                if ui.small_button("🗑").on_hover_text("Remove").clicked() {
+                    remove = Some(i);
+                }
+            });
+        }
+        ui.horizontal(|ui| {
+            let edit = ui.add(
+                egui::TextEdit::singleline(new_entry)
+                    .id_salt(id)
+                    .hint_text("e.g. 203.0.113.5 or 192.168.1.0/24")
+                    .desired_width(240.0),
+            );
+            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let ok = IpRule::parse(new_entry).is_some();
+            if (ui.add_enabled(ok, egui::Button::new("Add")).clicked() || (enter && ok)) && !list.contains(new_entry) {
+                list.push(new_entry.trim().to_string());
+                new_entry.clear();
+            }
+            if !new_entry.trim().is_empty() && !ok {
+                ui.label(RichText::new("not a valid address or range").small().color(WARN));
+            }
+        });
+    });
+    if let Some(i) = remove {
+        list.remove(i);
     }
 }
 
@@ -80,16 +230,26 @@ impl ServerApp {
             user_edit: User::default(),
             new_password: String::new(),
             show_new_password: false,
+            group_sel: None,
+            group_edit: Group::default(),
+            new_allow: String::new(),
+            new_deny: String::new(),
             error: None,
             lan_ip: lan_ip(),
             fingerprint: None,
             speed: (Instant::now(), 0, 0, 0.0, 0.0),
             updater: Updater::new("PuirkleFTP-Server.exe"),
+            svc: service::query(),
+            svc_checked: Instant::now(),
+            svc_status: None,
+            svc_log: Vec::new(),
+            svc_read: Instant::now() - Duration::from_secs(10),
+            svc_action: None,
         };
         if app.config.users.is_empty() {
             app.tab = Tab::Users;
         }
-        if app.config.start_on_launch {
+        if app.config.start_on_launch && !app.service_active() {
             app.start(&cc.egui_ctx);
         }
         if app.config.check_updates {
@@ -99,17 +259,20 @@ impl ServerApp {
     }
 
     fn info(&mut self, kind: LogKind, text: impl Into<String>) {
-        self.log.push(LogEvent {
-            time: chrono::Local::now().format("%H:%M:%S").to_string(),
-            session: 0,
-            who: String::new(),
-            kind,
-            text: text.into(),
-        });
+        self.log.push(log_event(kind, text));
+    }
+
+    /// True while the Windows service runs the server (this window then only watches it).
+    fn service_active(&self) -> bool {
+        matches!(self.svc, SvcState::Running | SvcState::Starting | SvcState::Stopping)
     }
 
     fn start(&mut self, ctx: &egui::Context) {
         if self.server.is_some() {
+            return;
+        }
+        if self.service_active() {
+            self.info(LogKind::Info, "The Windows service is already running the server.");
             return;
         }
         let ctx2 = ctx.clone();
@@ -146,6 +309,64 @@ impl ServerApp {
         }
     }
 
+    // ----- Windows service -------------------------------------------------
+
+    /// Run this program elevated with a service flag; Windows asks the user first.
+    fn service_command(&mut self, flag: &str) {
+        match service::run_elevated(flag) {
+            Ok(()) => {
+                self.svc_action = Some((flag.to_string(), SystemTime::now()));
+                self.info(LogKind::Info, "Waiting for Windows…");
+            }
+            Err(e) => self.info(LogKind::Err, e),
+        }
+    }
+
+    /// Check the service state, and read what a running service reports.
+    fn poll_service(&mut self, ctx: &egui::Context) {
+        let pending = self.svc_action.is_some();
+        let every = if pending { Duration::from_millis(500) } else { Duration::from_secs(2) };
+        if self.svc_checked.elapsed() >= every {
+            self.svc_checked = Instant::now();
+            let was_active = self.service_active();
+            self.svc = service::query();
+            if self.service_active() && !was_active {
+                self.log.clear();
+                self.svc_read = Instant::now() - Duration::from_secs(10);
+                if self.server.is_some() {
+                    self.stop();
+                    self.info(LogKind::Info, "The Windows service is running the server now, so this window's server was stopped.");
+                }
+            }
+            if !self.service_active() {
+                self.svc_status = None;
+                self.svc_log.clear();
+            }
+        }
+        if let Some((flag, when)) = self.svc_action.clone() {
+            let path = service::result_file();
+            let fresh = std::fs::metadata(&path).and_then(|m| m.modified()).map(|t| t + Duration::from_secs(1) >= when).unwrap_or(false);
+            if fresh {
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                let (state, message) = text.split_once('\n').unwrap_or(("error", text.as_str()));
+                let kind = if state.trim() == "ok" { LogKind::Ok } else { LogKind::Err };
+                let message = message.trim().to_string();
+                self.svc_action = None;
+                self.svc_checked = Instant::now() - Duration::from_secs(10);
+                self.info(kind, message);
+            } else if when.elapsed().map(|d| d > Duration::from_secs(60)).unwrap_or(true) {
+                self.svc_action = None;
+                self.info(LogKind::Err, format!("No answer from the helper ({flag}); check the service state below."));
+            }
+        }
+        if self.service_active() && self.svc_read.elapsed() >= Duration::from_secs(1) {
+            self.svc_read = Instant::now();
+            self.svc_status = runner::read_status();
+            self.svc_log = runner::read_log_tail(256 * 1024);
+        }
+        ctx.request_repaint_after(Duration::from_secs(1));
+    }
+
     // ----- header ----------------------------------------------------------
 
     fn header(&mut self, ctx: &egui::Context) {
@@ -155,21 +376,40 @@ impl ServerApp {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("PuirkleFTP Server").size(18.0).strong().color(ACCENT));
                     ui.add_space(14.0);
-                    let running = self.server.is_some();
-                    if running {
-                        ui.label(RichText::new("●").color(OK));
+                    let busy = self.svc_action.is_some();
+                    if self.service_active() {
+                        let port = self.svc_status.as_ref().map(|s| s.port).unwrap_or(self.config.port);
+                        status_dot(ui, OK);
+                        ui.label(RichText::new(format!("Running as a Windows service (port {port})")).color(OK).strong());
+                        ui.add_space(10.0);
+                        if ui.add_enabled(!busy, danger_button("■ Stop service")).clicked() {
+                            self.service_command("--stop-service");
+                        }
+                    } else if self.server.is_some() {
+                        status_dot(ui, OK);
                         ui.label(RichText::new(format!("Running on port {}", self.running_port)).color(OK).strong());
-                    } else {
-                        ui.label(RichText::new("●").color(MUTED));
-                        ui.label(RichText::new("Stopped").color(MUTED).strong());
-                    }
-                    ui.add_space(10.0);
-                    if running {
+                        ui.add_space(10.0);
                         if ui.add(danger_button("■ Stop server")).clicked() {
                             self.stop();
                         }
-                    } else if ui.add(accent_button("▶ Start server")).clicked() {
-                        self.start(ctx);
+                    } else {
+                        status_dot(ui, MUTED);
+                        ui.label(RichText::new("Stopped").color(MUTED).strong());
+                        ui.add_space(10.0);
+                        if self.svc.installed() {
+                            if ui
+                                .add_enabled(!busy, accent_button("▶ Start service"))
+                                .on_hover_text("The server is installed as a Windows service; this starts it.")
+                                .clicked()
+                            {
+                                self.service_command("--start-service");
+                            }
+                        } else if ui.add(accent_button("▶ Start server")).clicked() {
+                            self.start(ctx);
+                        }
+                    }
+                    if busy {
+                        ui.spinner();
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.button("About / Updates").clicked() {
@@ -179,6 +419,13 @@ impl ServerApp {
                 });
                 if let Some(e) = &self.error {
                     ui.label(RichText::new(e).color(ERR));
+                }
+                if let Some(st) = &self.svc_status {
+                    if !st.error.is_empty() {
+                        ui.label(RichText::new(format!("The service cannot listen: {}", st.error)).color(ERR));
+                    } else if !st.is_fresh() {
+                        ui.label(RichText::new("The service has not reported for a while.").color(WARN));
+                    }
                 }
             });
     }
@@ -190,7 +437,12 @@ impl ServerApp {
             .frame(egui::Frame::none().fill(DEEP_BG).inner_margin(10.0))
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 8.0;
-                for (t, label) in [(Tab::Dashboard, "📊  Dashboard"), (Tab::Users, "👤  Users"), (Tab::Settings, "⚙  Settings")] {
+                for (t, label) in [
+                    (Tab::Dashboard, "📊  Dashboard"),
+                    (Tab::Users, "👤  Users"),
+                    (Tab::Groups, "👥  Groups"),
+                    (Tab::Settings, "⚙  Settings"),
+                ] {
                     let sel = self.tab == t;
                     let text = RichText::new(label).size(15.0);
                     if ui
@@ -216,6 +468,7 @@ impl ServerApp {
         if self.log.len() > 5000 {
             self.log.drain(0..1000);
         }
+        let service = self.service_active();
         egui::TopBottomPanel::bottom("log")
             .resizable(true)
             .default_height(170.0)
@@ -223,20 +476,24 @@ impl ServerApp {
             .show(ctx, |ui| {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("📜 Log").strong());
+                    ui.label(RichText::new(if service { "📜 Log (from the service)" } else { "📜 Log" }).strong());
                     ui.checkbox(&mut self.show_commands, "Show FTP commands");
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("Clear").clicked() {
+                        if !service && ui.button("Clear").clicked() {
                             self.log.clear();
+                        }
+                        if service {
+                            ui.label(RichText::new(runner::log_file().display().to_string()).small().color(MUTED));
                         }
                     });
                 });
                 ui.separator();
+                let lines = self.svc_log.iter().chain(self.log.iter());
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
-                        for l in self.log.iter().filter(|l| self.show_commands || l.kind != LogKind::Cmd) {
+                        for l in lines.filter(|l| self.show_commands || l.kind != LogKind::Cmd) {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(&l.time).monospace().color(MUTED));
                                 if l.session > 0 {
@@ -261,29 +518,48 @@ impl ServerApp {
     // ----- dashboard --------------------------------------------------------
 
     fn dashboard(&mut self, ui: &mut egui::Ui) {
-        let Some(h) = &self.server else {
+        let service = self.service_active();
+        // (sessions, downloaded, uploaded, total sessions, bans, port)
+        type Snapshot = (Vec<SessionView>, u64, u64, u64, Vec<(String, u64)>, u16);
+        let snap: Option<Snapshot> = if service {
+            let st = self.svc_status.clone().unwrap_or_default();
+            Some((
+                st.sessions.iter().map(|s| s.to_view()).collect(),
+                st.bytes_down,
+                st.bytes_up,
+                st.total_sessions,
+                st.bans.iter().map(|b| (b.ip.clone(), b.secs_left)).collect(),
+                if st.port > 0 { st.port } else { self.config.port },
+            ))
+        } else {
+            self.server.as_ref().map(|h| {
+                let (d, u, t) = h.stats();
+                (h.sessions(), d, u, t, h.bans(), self.running_port)
+            })
+        };
+        let Some((sessions, down, up, total, bans, port)) = snap else {
             ui.add_space(30.0);
             ui.vertical_centered(|ui| {
                 ui.label(RichText::new("The server is stopped").size(20.0).strong());
                 ui.add_space(6.0);
                 if self.config.users.is_empty() {
-                    ui.label("1. Add a user on the Users tab (name, password, and the folder they can see).");
-                    ui.label("2. Click ▶ Start server.");
+                    ui.label("1. Add a user on the Users tab (name, password, and the folders they can see).");
+                    ui.label(if self.svc.installed() { "2. Click ▶ Start service." } else { "2. Click ▶ Start server." });
                     ui.label("3. Connect from PuirkleFTP (or any FTP program) to this PC's address.");
+                } else if self.svc.installed() {
+                    ui.label("Click ▶ Start service at the top to let people connect.");
                 } else {
                     ui.label("Click ▶ Start server at the top to let people connect.");
                 }
             });
             return;
         };
-        let sessions = h.sessions();
-        let (down, up, total) = h.stats();
 
         // Speed, averaged over ~1 second.
         let (t0, d0, u0, sd, su) = self.speed;
         let dt = t0.elapsed().as_secs_f64();
         if dt >= 1.0 {
-            self.speed = (Instant::now(), down, up, (down - d0) as f64 / dt, (up - u0) as f64 / dt);
+            self.speed = (Instant::now(), down, up, down.saturating_sub(d0) as f64 / dt, up.saturating_sub(u0) as f64 / dt);
         } else {
             self.speed = (t0, d0, u0, sd, su);
         }
@@ -299,14 +575,14 @@ impl ServerApp {
                 TlsMode::Allow => "FTP or FTPS",
                 TlsMode::Require => "FTPS",
             };
-            let mut addrs = vec![format!("This PC:  localhost  port {}", self.running_port)];
+            let mut addrs = vec![format!("This PC:  localhost  port {port}")];
             if let Some(ip) = self.lan_ip {
                 if self.config.listen_ip != "127.0.0.1" {
-                    addrs.push(format!("Your network:  {ip}  port {}", self.running_port));
+                    addrs.push(format!("Your network:  {ip}  port {port}"));
                 }
             }
             if !self.config.external_ip.trim().is_empty() {
-                addrs.push(format!("Internet:  {}  port {} (needs port forwarding on your router)", self.config.external_ip.trim(), self.running_port));
+                addrs.push(format!("Internet:  {}  port {port} (needs port forwarding on your router)", self.config.external_ip.trim()));
             }
             for a in addrs {
                 ui.label(RichText::new(a).monospace());
@@ -373,8 +649,46 @@ impl ServerApp {
                 }
             });
         });
-        if let (Some(id), Some(h)) = (kick, &self.server) {
-            h.kick(id);
+
+        ui.add_space(8.0);
+        ui.label(RichText::new("Banned addresses").strong());
+        let mut unban = None;
+        egui::Frame::none().fill(PANE_BG).rounding(8.0).inner_margin(8.0).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if bans.is_empty() {
+                ui.label(RichText::new("Nobody is banned. Addresses are banned after too many wrong passwords (see Settings).").color(MUTED));
+                return;
+            }
+            egui::Grid::new("bans").striped(true).num_columns(3).spacing([18.0, 6.0]).show(ui, |ui| {
+                for (ip, secs) in &bans {
+                    ui.label(RichText::new(ip).monospace());
+                    ui.label(format!("{} left", fmt_age(Duration::from_secs(*secs))));
+                    if ui.small_button("Unban").on_hover_text("Let this address connect again").clicked() {
+                        unban = Some(ip.clone());
+                    }
+                    ui.end_row();
+                }
+            });
+        });
+
+        if service {
+            if let Some(id) = kick {
+                if let Err(e) = runner::send_control(|c| c.kick.push(id)) {
+                    self.info(LogKind::Err, format!("Could not ask the service: {e}"));
+                }
+            }
+            if let Some(ip) = unban {
+                if let Err(e) = runner::send_control(|c| c.unban.push(ip)) {
+                    self.info(LogKind::Err, format!("Could not ask the service: {e}"));
+                }
+            }
+        } else if let Some(h) = &self.server {
+            if let Some(id) = kick {
+                h.kick(id);
+            }
+            if let Some(ip) = unban {
+                h.unban(&ip);
+            }
         }
     }
 
@@ -428,13 +742,10 @@ impl ServerApp {
         }
         if add {
             self.user_sel = None;
+            let docs = dirs::document_dir().or_else(dirs::home_dir).map(|p| p.display().to_string()).unwrap_or_default();
             self.user_edit = User {
                 name: format!("user{}", self.config.users.len() + 1),
-                home: dirs::document_dir()
-                    .or_else(dirs::home_dir)
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default(),
-                can_delete: true,
+                mounts: vec![Mount { virtual_path: "/".into(), real_path: docs, can_delete: true, ..Mount::default() }],
                 ..User::default()
             };
             self.new_password.clear();
@@ -454,6 +765,7 @@ impl ServerApp {
         ui.label(RichText::new(if editing_existing { "Edit user" } else { "New user" }).strong());
         ui.add_space(4.0);
         let u = &mut self.user_edit;
+        let groups = &self.config.groups;
         egui::Grid::new("user_form").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
             ui.label("User name");
             ui.add(egui::TextEdit::singleline(&mut u.name).desired_width(260.0));
@@ -473,26 +785,23 @@ impl ServerApp {
             });
             ui.end_row();
 
-            ui.label("Folder");
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut u.home).desired_width(220.0));
-                if ui.button("Browse…").clicked() {
-                    let mut d = rfd::FileDialog::new().set_title("Folder this user can see");
-                    if !u.home.is_empty() {
-                        d = d.set_directory(&u.home);
-                    }
-                    if let Some(p) = d.pick_folder() {
-                        u.home = p.display().to_string();
-                    }
+            ui.label("Group");
+            let shown = if u.group.trim().is_empty() { "(no group)".to_string() } else { u.group.clone() };
+            egui::ComboBox::from_id_salt("user_group").selected_text(shown).width(200.0).show_ui(ui, |ui| {
+                ui.selectable_value(&mut u.group, String::new(), "(no group)");
+                for g in groups {
+                    ui.selectable_value(&mut u.group, g.name.clone(), &g.name);
                 }
             });
             ui.end_row();
 
-            ui.label("Can");
-            ui.vertical(|ui| {
-                ui.checkbox(&mut u.can_read, "Download files and see folders");
-                ui.checkbox(&mut u.can_write, "Upload files, make folders, rename");
-                ui.checkbox(&mut u.can_delete, "Delete and overwrite files");
+            ui.label("Speed limit");
+            ui.horizontal(|ui| {
+                ui.label("⬇");
+                speed_field(ui, &mut u.max_down_kbps);
+                ui.label("⬆");
+                speed_field(ui, &mut u.max_up_kbps);
+                ui.label(RichText::new("0 = use the group's limit (or none)").small().color(MUTED));
             });
             ui.end_row();
 
@@ -501,16 +810,31 @@ impl ServerApp {
             ui.end_row();
         });
 
-        let home_ok = PathBuf::from(&u.home).is_dir();
-        if !u.home.trim().is_empty() && !home_ok {
-            ui.label(RichText::new("⚠ That folder does not exist.").color(WARN));
+        ui.add_space(6.0);
+        ui.label(RichText::new("Folders").strong());
+        mounts_editor(ui, "user_mounts", &mut u.mounts);
+        let group = groups.iter().find(|g| !u.group.is_empty() && g.name.eq_ignore_ascii_case(&u.group));
+        if let Some(g) = group {
+            if !g.mounts.is_empty() {
+                let list: Vec<&str> = g.mounts.iter().map(|m| m.virtual_path.as_str()).collect();
+                ui.label(
+                    RichText::new(format!("Also gets the folders of group {}: {}", g.name, list.join(", ")))
+                        .small()
+                        .color(MUTED),
+                );
+            }
+        } else if !u.group.is_empty() {
+            ui.label(RichText::new(format!("⚠ The group \"{}\" does not exist any more.", u.group)).color(WARN));
+        }
+        if u.mounts.is_empty() && group.map_or(true, |g| g.mounts.is_empty()) {
+            ui.label(RichText::new("⚠ This user has no folders yet, so they cannot log in.").color(WARN));
         }
         let no_password = !u.has_password() && self.new_password.is_empty();
         if no_password {
             ui.label(RichText::new("⚠ Without a password anyone can log in as this user.").color(WARN));
         }
         ui.label(
-            RichText::new("The user sees this folder as \"/\" and cannot go above it.")
+            RichText::new("The user cannot go above these folders. If nothing is shown as \"/\", the top level just lists the folders.")
                 .small()
                 .color(MUTED),
         );
@@ -528,6 +852,8 @@ impl ServerApp {
                 self.info(LogKind::Err, "User names cannot be empty or contain spaces.");
             } else if clash {
                 self.info(LogKind::Err, format!("There is already a user called {}.", u.name));
+            } else if let Err(e) = clean_mounts(&mut u.mounts) {
+                self.info(LogKind::Err, e);
             } else {
                 if !self.new_password.is_empty() {
                     u.set_password(&self.new_password);
@@ -543,6 +869,153 @@ impl ServerApp {
                 self.user_edit = u.clone();
                 self.save_config();
                 self.info(LogKind::Ok, format!("Saved user {}", u.name));
+            }
+        }
+    }
+
+    // ----- groups ----------------------------------------------------------
+
+    fn groups(&mut self, ui: &mut egui::Ui) {
+        let mut pick = None;
+        let mut add = false;
+        let mut remove = false;
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(200.0);
+                ui.label(RichText::new("Groups").strong());
+                egui::Frame::none().fill(PANE_BG).rounding(6.0).inner_margin(6.0).show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(300.0)
+                        .min_scrolled_height(220.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if self.config.groups.is_empty() {
+                                ui.label(RichText::new("No groups yet.\nGroups give several users the same folders and speed limits.").color(MUTED));
+                            }
+                            for (i, g) in self.config.groups.iter().enumerate() {
+                                if ui.selectable_label(self.group_sel == Some(i), format!("👥 {}", g.name)).clicked() {
+                                    pick = Some(i);
+                                }
+                            }
+                        });
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("➕ Add group").clicked() {
+                        add = true;
+                    }
+                    if ui.add_enabled(self.group_sel.is_some(), egui::Button::new("🗑 Remove")).clicked() {
+                        remove = true;
+                    }
+                });
+            });
+            ui.separator();
+            ui.vertical(|ui| self.group_form(ui));
+        });
+
+        if let Some(i) = pick {
+            self.group_sel = Some(i);
+            self.group_edit = self.config.groups[i].clone();
+        }
+        if add {
+            self.group_sel = None;
+            self.group_edit = Group { name: format!("group{}", self.config.groups.len() + 1), ..Group::default() };
+        }
+        if remove {
+            if let Some(i) = self.group_sel.take() {
+                let g = self.config.groups.remove(i);
+                for u in &mut self.config.users {
+                    if u.group.eq_ignore_ascii_case(&g.name) {
+                        u.group.clear();
+                    }
+                }
+                self.save_config();
+                self.info(LogKind::Info, format!("Removed group {}", g.name));
+                self.group_edit = Group::default();
+            }
+        }
+    }
+
+    fn group_form(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new(if self.group_sel.is_some() { "Edit group" } else { "New group" }).strong());
+        ui.add_space(4.0);
+        let g = &mut self.group_edit;
+        egui::Grid::new("group_form").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+            ui.label("Group name");
+            ui.add(egui::TextEdit::singleline(&mut g.name).desired_width(260.0));
+            ui.end_row();
+            ui.label("Speed limit");
+            ui.horizontal(|ui| {
+                ui.label("⬇");
+                speed_field(ui, &mut g.max_down_kbps);
+                ui.label("⬆");
+                speed_field(ui, &mut g.max_up_kbps);
+                ui.label(RichText::new("per transfer, 0 = no limit").small().color(MUTED));
+            });
+            ui.end_row();
+        });
+        ui.add_space(6.0);
+        ui.label(RichText::new("Folders for everyone in this group").strong());
+        mounts_editor(ui, "group_mounts", &mut g.mounts);
+        let old_name = self.group_sel.map(|i| self.config.groups[i].name.clone());
+        let members: Vec<&str> = self
+            .config
+            .users
+            .iter()
+            .filter(|u| old_name.as_deref().is_some_and(|n| u.group.eq_ignore_ascii_case(n)))
+            .map(|u| u.name.as_str())
+            .collect();
+        ui.label(
+            RichText::new(if members.is_empty() {
+                "No users in this group yet. Pick the group on the Users tab.".to_string()
+            } else {
+                format!("Members: {}", members.join(", "))
+            })
+            .small()
+            .color(MUTED),
+        );
+        ui.label(
+            RichText::new("A user's own folders and speed limits win over the group's when both are set.")
+                .small()
+                .color(MUTED),
+        );
+        ui.add_space(8.0);
+        if ui.add(accent_button("💾 Save group")).clicked() {
+            let mut g = self.group_edit.clone();
+            g.name = g.name.trim().to_string();
+            let clash = self
+                .config
+                .groups
+                .iter()
+                .enumerate()
+                .any(|(i, o)| o.name.eq_ignore_ascii_case(&g.name) && Some(i) != self.group_sel);
+            if g.name.is_empty() {
+                self.info(LogKind::Err, "Group names cannot be empty.");
+            } else if clash {
+                self.info(LogKind::Err, format!("There is already a group called {}.", g.name));
+            } else if let Err(e) = clean_mounts(&mut g.mounts) {
+                self.info(LogKind::Err, e);
+            } else {
+                // Renaming a group keeps its members.
+                if let Some(old) = &old_name {
+                    for u in &mut self.config.users {
+                        if u.group.eq_ignore_ascii_case(old) {
+                            u.group = g.name.clone();
+                        }
+                    }
+                }
+                match self.group_sel {
+                    Some(i) => self.config.groups[i] = g.clone(),
+                    None => {
+                        self.config.groups.push(g.clone());
+                        self.group_sel = Some(self.config.groups.len() - 1);
+                    }
+                }
+                self.group_edit = g.clone();
+                if let Some(i) = self.user_sel {
+                    self.user_edit.group = self.config.users[i].group.clone();
+                }
+                self.save_config();
+                self.info(LogKind::Ok, format!("Saved group {}", g.name));
             }
         }
     }
@@ -587,13 +1060,7 @@ impl ServerApp {
                     match config::regenerate_certificate() {
                         Ok(()) => {
                             self.fingerprint = config::certificate_fingerprint();
-                            self.log.push(LogEvent {
-                                time: chrono::Local::now().format("%H:%M:%S").to_string(),
-                                session: 0,
-                                who: String::new(),
-                                kind: LogKind::Ok,
-                                text: "New certificate created (used after the server restarts)".into(),
-                            });
+                            self.log.push(log_event(LogKind::Ok, "New certificate created (used after the server restarts)"));
                         }
                         Err(e) => self.error = Some(e),
                     }
@@ -624,6 +1091,52 @@ impl ServerApp {
             ui.add(egui::DragValue::new(&mut d.max_connections).range(1..=1000));
             ui.end_row();
 
+            ui.label("Speed limit for everyone");
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label("⬇ Downloads");
+                    speed_field(ui, &mut d.max_down_kbps);
+                    ui.label("⬆ Uploads");
+                    speed_field(ui, &mut d.max_up_kbps);
+                });
+                ui.label(RichText::new("Shared by all users together. 0 = no limit.").small().color(MUTED));
+            });
+            ui.end_row();
+
+            ui.label("Wrong passwords");
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Ban an address after");
+                    ui.add(egui::DragValue::new(&mut d.ban_after_failed).range(0..=1000));
+                    ui.label("failed logins within");
+                    ui.add(egui::DragValue::new(&mut d.ban_window_minutes).range(1..=10_000).suffix(" min"));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("for");
+                    ui.add(egui::DragValue::new(&mut d.ban_minutes).range(1..=1_000_000).suffix(" min"));
+                    ui.label(RichText::new("Set the count to 0 to never ban.").small().color(MUTED));
+                });
+            });
+            ui.end_row();
+
+            ui.label("Blocked addresses");
+            ip_list_editor(ui, "deny_new", &mut d.deny_ips, &mut self.new_deny);
+            ui.end_row();
+
+            ui.label("Only allow");
+            ui.vertical(|ui| {
+                ip_list_editor(ui, "allow_new", &mut d.allow_ips, &mut self.new_allow);
+                ui.label(
+                    RichText::new("Leave empty to allow everyone. If you add any, only those addresses can connect.")
+                        .small()
+                        .color(MUTED),
+                );
+                if !d.allow_ips.is_empty() && !d.allow_ips.iter().any(|r| IpRule::parse(r).is_some_and(|r| r.matches([127, 0, 0, 1].into()))) {
+                    ui.label(RichText::new("⚠ This PC (127.0.0.1) is not in the list.").color(WARN));
+                }
+            });
+            ui.end_row();
+
             ui.label("Welcome message");
             ui.add(egui::TextEdit::singleline(&mut d.welcome).desired_width(320.0));
             ui.end_row();
@@ -639,17 +1152,20 @@ impl ServerApp {
         let network_changed = self.draft.port != self.config.port
             || self.draft.listen_ip != self.config.listen_ip
             || self.draft.tls != self.config.tls;
+        let service = self.service_active();
         ui.horizontal(|ui| {
             if ui.add(accent_button("💾 Save settings")).clicked() {
                 let users = std::mem::take(&mut self.config.users);
+                let groups = std::mem::take(&mut self.config.groups);
                 self.config = self.draft.clone();
                 self.config.users = users;
+                self.config.groups = groups;
                 if self.config.passive_min > self.config.passive_max {
                     std::mem::swap(&mut self.config.passive_min, &mut self.config.passive_max);
                 }
                 self.save_config();
                 self.draft = self.config.clone();
-                self.info(LogKind::Ok, "Settings saved");
+                self.info(LogKind::Ok, if service { "Settings saved; the service picks them up in a moment" } else { "Settings saved" });
                 if network_changed && self.server.is_some() {
                     self.info(LogKind::Info, "Restarting the server to use the new port / encryption settings…");
                     self.stop();
@@ -660,20 +1176,86 @@ impl ServerApp {
                 self.draft = self.config.clone();
             }
         });
-        if network_changed && self.server.is_some() {
+        if network_changed && (self.server.is_some() || service) {
             ui.label(RichText::new("Saving restarts the server; connected users will be disconnected.").color(WARN));
         }
         ui.add_space(6.0);
         ui.label(
-            RichText::new(format!("Settings file: {}", config::config_dir().join("server.json").display()))
+            RichText::new(format!("Settings file: {}", config::config_file().display()))
                 .small()
                 .color(MUTED),
         );
+        ui.add_space(14.0);
+        self.service_section(ui);
+    }
+
+    fn service_section(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Windows service").strong());
+        egui::Frame::none().fill(PANE_BG).rounding(8.0).inner_margin(12.0).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new(
+                    "Run the server in the background whenever Windows starts, even when nobody is logged in. \
+                     This window can then be closed; open it again to change users and settings.",
+                )
+                .color(MUTED),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label("State:");
+                let c = match self.svc {
+                    SvcState::Running => OK,
+                    SvcState::Unknown => WARN,
+                    _ => Color32::from_gray(200),
+                };
+                ui.label(RichText::new(self.svc.label()).color(c).strong());
+                if self.svc_action.is_some() {
+                    ui.spinner();
+                    ui.label(RichText::new("Waiting for Windows…").color(MUTED));
+                }
+            });
+            ui.add_space(4.0);
+            let busy = self.svc_action.is_some();
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(!busy, |ui| {
+                    if !self.svc.installed() {
+                        if ui.add(accent_button("Install and start")).clicked() {
+                            if self.server.is_some() {
+                                self.stop();
+                                self.info(LogKind::Info, "Stopped this window's server so the service can use the port.");
+                            }
+                            self.service_command("--install-service");
+                        }
+                    } else {
+                        match self.svc {
+                            SvcState::Running | SvcState::Starting => {
+                                if ui.add(danger_button("Stop")).clicked() {
+                                    self.service_command("--stop-service");
+                                }
+                            }
+                            _ => {
+                                if ui.add(accent_button("Start")).clicked() {
+                                    if self.server.is_some() {
+                                        self.stop();
+                                    }
+                                    self.service_command("--start-service");
+                                }
+                            }
+                        }
+                        if ui.add(danger_button("Uninstall")).clicked() {
+                            self.service_command("--uninstall-service");
+                        }
+                    }
+                });
+            });
+            ui.label(RichText::new("These buttons need administrator rights; Windows will ask.").small().color(MUTED));
+        });
     }
 }
 
 impl eframe::App for ServerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_service(ctx);
         self.updater.ui(ctx, Some("Connected users will be disconnected when the server restarts."));
         self.header(ctx);
         self.tabs(ctx);
@@ -684,6 +1266,7 @@ impl eframe::App for ServerApp {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.tab {
                     Tab::Dashboard => self.dashboard(ui),
                     Tab::Users => self.users(ui),
+                    Tab::Groups => self.groups(ui),
                     Tab::Settings => self.settings(ui),
                 });
             });

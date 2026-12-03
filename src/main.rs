@@ -3,8 +3,10 @@
 
 mod app;
 mod ftp;
+mod limit;
 mod local;
 mod model;
+mod net;
 mod remote;
 mod sftp;
 mod sites;
@@ -17,8 +19,9 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("PuirkleFTP")
-            .with_inner_size([1200.0, 680.0])
+            .with_inner_size([1180.0, 620.0])
             .with_min_inner_size([820.0, 480.0])
+            .with_maximized(true)
             .with_drag_and_drop(true)
             .with_icon(theme::app_icon(false)),
         ..Default::default()

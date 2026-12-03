@@ -1,7 +1,11 @@
 //! The FTP / FTPS server engine. One thread accepts connections; every client
-//! gets its own thread. Users only ever see their home folder ("/").
+//! gets its own thread. Users see the folders ("mounts") given to them and
+//! their group, arranged under "/".
 
 use super::config::{ServerConfig, TlsMode, User};
+use super::ipfilter::{self, Bans};
+use super::limit::{self, Bucket, SharedBucket};
+use super::vfs::{Node, Perms, Resolved, Vfs};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -72,6 +76,10 @@ pub struct Shared {
     stop: AtomicBool,
     tls: Option<Arc<rustls::ServerConfig>>,
     next_id: AtomicU64,
+    bans: Arc<Mutex<Bans>>,
+    /// Server-wide speed limits, shared by all transfers.
+    limit_down: SharedBucket,
+    limit_up: SharedBucket,
     pub bytes_down: AtomicU64,
     pub bytes_up: AtomicU64,
     pub total_sessions: AtomicU64,
@@ -137,7 +145,7 @@ impl ServerHandle {
         )
     }
 
-    /// Apply changed users / welcome text to the running server.
+    /// Apply changed users, groups, limits and IP rules to the running server.
     pub fn update_config(&self, cfg: ServerConfig) {
         if let Ok(mut c) = self.shared.config.write() {
             *c = cfg;
@@ -145,12 +153,24 @@ impl ServerHandle {
     }
 
     pub fn kick(&self, id: u64) {
-        if let Ok(m) = self.shared.sessions.lock() {
-            if let Some(s) = m.get(&id) {
-                let _ = s.stream.shutdown(Shutdown::Both);
-            }
+        let found = match self.shared.sessions.lock() {
+            Ok(m) => m.get(&id).map(|s| s.stream.shutdown(Shutdown::Both)).is_some(),
+            Err(_) => false,
+        };
+        if found {
+            self.shared.log(id, "", LogKind::Info, "Disconnected by the administrator");
         }
-        self.shared.log(id, "", LogKind::Info, "Disconnected by the administrator");
+    }
+
+    /// Currently banned addresses with the seconds left.
+    pub fn bans(&self) -> Vec<(String, u64)> {
+        self.shared.bans.lock().map(|mut b| b.list()).unwrap_or_default()
+    }
+
+    pub fn unban(&self, ip: &str) {
+        if self.shared.bans.lock().map(|mut b| b.unban(ip)).unwrap_or(false) {
+            self.shared.log(0, "", LogKind::Info, format!("Unbanned {ip}"));
+        }
     }
 
     pub fn stop(mut self) {
@@ -172,6 +192,16 @@ pub fn start(
     cfg: ServerConfig,
     log_tx: Sender<LogEvent>,
     repaint: impl Fn() + Send + Sync + 'static,
+) -> Result<ServerHandle, String> {
+    start_with_bans(cfg, log_tx, repaint, Arc::default())
+}
+
+/// Like `start`, keeping an existing ban list (used when the listener restarts).
+pub fn start_with_bans(
+    cfg: ServerConfig,
+    log_tx: Sender<LogEvent>,
+    repaint: impl Fn() + Send + Sync + 'static,
+    bans: Arc<Mutex<Bans>>,
 ) -> Result<ServerHandle, String> {
     let tls = match cfg.tls {
         TlsMode::Off => None,
@@ -197,6 +227,7 @@ pub fn start(
         }
     }
 
+    let (down, up) = (cfg.max_down_kbps * 1024, cfg.max_up_kbps * 1024);
     let shared = Arc::new(Shared {
         config: RwLock::new(cfg),
         sessions: Mutex::new(HashMap::new()),
@@ -205,6 +236,9 @@ pub fn start(
         stop: AtomicBool::new(false),
         tls,
         next_id: AtomicU64::new(1),
+        bans,
+        limit_down: SharedBucket::new(down),
+        limit_up: SharedBucket::new(up),
         bytes_down: AtomicU64::new(0),
         bytes_up: AtomicU64::new(0),
         total_sessions: AtomicU64::new(0),
@@ -234,6 +268,12 @@ fn bind_error(port: u16, e: io::Error) -> String {
     }
 }
 
+fn refuse(stream: TcpStream, msg: &str) {
+    let mut s = stream;
+    let _ = s.write_all(format!("421 {msg}\r\n").as_bytes());
+    let _ = s.shutdown(Shutdown::Both);
+}
+
 fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
     if let Ok(a) = listener.local_addr() {
         shared.log(0, "", LogKind::Ok, format!("Listening on {a}"));
@@ -242,12 +282,26 @@ fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
         match listener.accept() {
             Ok((stream, peer)) => {
                 let _ = stream.set_nonblocking(false);
-                let max = shared.config.read().map(|c| c.max_connections).unwrap_or(50);
+                let ip = peer.ip().to_canonical();
+                let (max, allowed) = shared
+                    .config
+                    .read()
+                    .map(|c| (c.max_connections, ipfilter::is_allowed(&c, ip)))
+                    .unwrap_or((50, true));
+                if !allowed {
+                    refuse(stream, "Your address is not allowed to connect to this server.");
+                    shared.log(0, &ip.to_string(), LogKind::Err, "Refused: address blocked by the IP rules");
+                    continue;
+                }
+                if shared.bans.lock().map(|mut b| b.is_banned(ip)).unwrap_or(false) {
+                    refuse(stream, "Too many failed logins from your address. Try again later.");
+                    shared.log(0, &ip.to_string(), LogKind::Err, "Refused: address is banned");
+                    continue;
+                }
                 let count = shared.sessions.lock().map(|m| m.len()).unwrap_or(0);
                 if count >= max {
-                    let mut s = stream;
-                    let _ = s.write_all(b"421 Too many users connected, please try again later.\r\n");
-                    shared.log(0, &peer.ip().to_string(), LogKind::Err, "Refused: too many connections");
+                    refuse(stream, "Too many users connected, please try again later.");
+                    shared.log(0, &ip.to_string(), LogKind::Err, "Refused: too many connections");
                     continue;
                 }
                 let id = shared.next_id.fetch_add(1, Ordering::SeqCst);
@@ -304,7 +358,6 @@ impl Write for Stream {
 }
 
 impl Stream {
-
     /// Wrap a TCP connection in TLS and finish the handshake right away.
     fn tls(mut tcp: TcpStream, cfg: &Arc<rustls::ServerConfig>) -> io::Result<Stream> {
         let mut conn = ServerConnection::new(cfg.clone()).map_err(io::Error::other)?;
@@ -340,6 +393,12 @@ enum DataSetup {
     Active(SocketAddr),
 }
 
+/// What RNFR picked: the real path and the mount it lives in.
+struct RenameFrom {
+    path: PathBuf,
+    mount: String,
+}
+
 struct Session {
     id: u64,
     shared: Arc<Shared>,
@@ -349,10 +408,12 @@ struct Session {
     local: SocketAddr,
     pending_user: Option<String>,
     user: Option<User>,
+    /// The logged-in user's folders, refreshed before every command.
+    vfs: Vfs,
     failed_logins: u32,
     cwd: String,
     rest: u64,
-    rename_from: Option<PathBuf>,
+    rename_from: Option<RenameFrom>,
     prot_private: bool,
     data: DataSetup,
 }
@@ -388,6 +449,7 @@ fn run_session(id: u64, tcp: TcpStream, peer: SocketAddr, shared: Arc<Shared>) {
         local,
         pending_user: None,
         user: None,
+        vfs: Vfs::default(),
         failed_logins: 0,
         cwd: "/".into(),
         rest: 0,
@@ -412,6 +474,24 @@ fn run_session(id: u64, tcp: TcpStream, peer: SocketAddr, shared: Arc<Shared>) {
     shared.log(id, &ip, LogKind::Info, "Disconnected");
 }
 
+/// Parse an MFMT / MDTM time "YYYYMMDDHHMMSS[.sss]" (UTC).
+fn parse_ftp_time(s: &str) -> Option<SystemTime> {
+    let digits = s.split('.').next()?;
+    if digits.len() != 14 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n = |a: usize, b: usize| digits[a..b].parse::<u32>().ok();
+    let date = chrono::NaiveDate::from_ymd_opt(n(0, 4)? as i32, n(4, 6)?, n(6, 8)?)?;
+    let dt = date.and_hms_opt(n(8, 10)?, n(10, 12)?, n(12, 14)?)?;
+    let secs = dt.and_utc().timestamp();
+    if secs >= 0 {
+        Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs as u64))
+    } else {
+        Some(SystemTime::UNIX_EPOCH - Duration::from_secs(secs.unsigned_abs()))
+    }
+}
+
+const MOUNT_POINT_MSG: &str = "This is a shared folder set up by the server owner; it cannot be renamed or deleted.";
 
 impl Session {
     fn who(&self) -> String {
@@ -439,6 +519,12 @@ impl Session {
         out.push_str(&format!("{code} {last}\r\n"));
         self.ctrl.write_all(out.as_bytes())?;
         self.ctrl.flush()
+    }
+
+    /// Reply with an error and forget any prepared data connection.
+    fn deny(&mut self, code: u16, text: &str) -> io::Result<()> {
+        self.data = DataSetup::None;
+        self.reply(code, text)
     }
 
     fn read_line(&mut self) -> io::Result<Option<String>> {
@@ -483,6 +569,21 @@ impl Session {
 
     fn config(&self) -> ServerConfig {
         self.shared.config.read().map(|c| c.clone()).unwrap_or_default()
+    }
+
+    /// Pick up changed settings for the logged-in user. None if the account is gone or disabled.
+    fn refresh_user(&mut self) -> Option<User> {
+        let name = self.user.as_ref()?.name.clone();
+        let cfg = self.shared.config.read().ok()?;
+        let u = cfg.find_user(&name).filter(|u| u.enabled)?.clone();
+        self.vfs = Vfs::new(cfg.effective_mounts(&u));
+        drop(cfg);
+        self.user = Some(u.clone());
+        Some(u)
+    }
+
+    fn lookup(&self, virt: &str) -> Option<Resolved> {
+        self.vfs.resolve(virt)
     }
 
     /// Returns Ok(true) when the client said goodbye.
@@ -566,13 +667,16 @@ impl Session {
                 let found = cfg.find_user(&name).cloned();
                 match found {
                     Some(u) if u.enabled && u.check_password(arg) => {
-                        let home = PathBuf::from(&u.home);
-                        if u.home.trim().is_empty() || !home.is_dir() {
-                            self.log(LogKind::Err, format!("Login refused: home folder of {} does not exist ({})", u.name, u.home));
-                            self.reply(530, "Your home folder is not available. Ask the server owner.")?;
+                        let mounts = cfg.effective_mounts(&u);
+                        if !mounts.iter().any(|m| Path::new(&m.real_path).is_dir()) {
+                            let list: Vec<String> = mounts.iter().map(|m| m.real_path.clone()).collect();
+                            let list = if list.is_empty() { "no folders set up".to_string() } else { list.join(", ") };
+                            self.log(LogKind::Err, format!("Login refused: none of the folders of {} exist ({list})", u.name));
+                            self.reply(530, "Your folders are not available. Ask the server owner.")?;
                             return Ok(false);
                         }
                         let display = u.name.clone();
+                        self.vfs = Vfs::new(mounts);
                         self.user = Some(u);
                         self.cwd = "/".into();
                         self.shared.update_session(self.id, |s| s.user = display.clone());
@@ -582,6 +686,20 @@ impl Session {
                     _ => {
                         self.failed_logins += 1;
                         self.log(LogKind::Err, format!("Login failed for \"{name}\""));
+                        let ip = self.peer.ip().to_canonical();
+                        let banned = self.shared.bans.lock().map(|mut b| b.record_failure(ip, &cfg)).unwrap_or(false);
+                        if banned {
+                            self.log(
+                                LogKind::Err,
+                                format!(
+                                    "Banned {ip} for {} minutes after {} failed logins",
+                                    cfg.ban_minutes.max(1),
+                                    cfg.ban_after_failed
+                                ),
+                            );
+                            self.reply(421, "Too many failed logins. Your address is blocked for a while.")?;
+                            return Ok(true);
+                        }
                         // Slow down password guessing.
                         thread::sleep(Duration::from_millis(800 * self.failed_logins as u64));
                         self.reply(530, "Login incorrect.")?;
@@ -599,6 +717,7 @@ impl Session {
                     " MLST type*;size*;modify*;perm*;".into(),
                     " SIZE".into(),
                     " MDTM".into(),
+                    " MFMT".into(),
                     " REST STREAM".into(),
                     " EPSV".into(),
                 ];
@@ -633,10 +752,15 @@ impl Session {
             _ => {}
         }
 
-        let Some(user) = self.user.clone() else {
+        if self.user.is_none() {
             self.reply(530, "Please log in with USER and PASS.")?;
             return Ok(false);
-        };
+        }
+        if self.refresh_user().is_none() {
+            self.log(LogKind::Info, "Account was removed or turned off; disconnecting");
+            self.reply(421, "Your account was removed or turned off.")?;
+            return Ok(true);
+        }
 
         match cmd {
             "PWD" | "XPWD" => {
@@ -645,8 +769,12 @@ impl Session {
             }
             "CWD" | "XCWD" => {
                 let v = self.resolve(arg);
-                match self.real(&user, &v) {
-                    Some(p) if p.is_dir() => {
+                match self.lookup(&v).map(|r| r.node) {
+                    Some(Node::Virtual) => {
+                        self.cwd = v;
+                        self.reply(250, "OK.")?;
+                    }
+                    Some(Node::Real { path, .. }) if path.is_dir() => {
                         self.cwd = v;
                         self.reply(250, "OK.")?;
                     }
@@ -671,58 +799,44 @@ impl Session {
             "EPSV" => self.cmd_pasv(true)?,
             "PORT" => self.cmd_port(arg, false)?,
             "EPRT" => self.cmd_port(arg, true)?,
-            "LIST" | "NLST" | "MLSD" => {
-                if !user.can_read {
-                    self.data = DataSetup::None;
-                    return self.reply(550, "Permission denied.").map(|_| false);
-                }
-                self.cmd_list(&user, cmd, arg)?;
-            }
+            "LIST" | "NLST" | "MLSD" => self.cmd_list(cmd, arg)?,
             "MLST" => {
                 let v = self.resolve(if arg.trim().is_empty() { "." } else { arg });
-                match self.real(&user, &v).and_then(|p| fs::metadata(&p).ok().map(|m| (p, m))) {
-                    Some((_, md)) => {
-                        let line = format!(" {} {}", mlsx_facts(&md, &user), v);
-                        self.reply_multi(250, &["Listing".to_string(), line], "End")?;
+                let facts = match self.lookup(&v) {
+                    Some(Resolved { node: Node::Virtual, perms }) => Some(mlsx_facts(&EntryInfo::folder(), perms)),
+                    Some(Resolved { node: Node::Real { path, .. }, perms }) => {
+                        fs::metadata(path).ok().map(|md| mlsx_facts(&EntryInfo::of(&md), perms))
                     }
+                    None => None,
+                };
+                match facts {
+                    Some(f) => self.reply_multi(250, &["Listing".to_string(), format!(" {f} {v}")], "End")?,
                     None => self.reply(550, "Not found.")?,
                 }
             }
             "SIZE" => {
                 let v = self.resolve(arg);
-                match self.real(&user, &v).and_then(|p| fs::metadata(p).ok()) {
+                match self.real_path(&v).and_then(|p| fs::metadata(p).ok()) {
                     Some(md) if md.is_file() => self.reply(213, &md.len().to_string())?,
                     _ => self.reply(550, "Not a file.")?,
                 }
             }
             "MDTM" => {
                 let v = self.resolve(arg);
-                match self.real(&user, &v).and_then(|p| fs::metadata(p).ok()) {
+                match self.real_path(&v).and_then(|p| fs::metadata(p).ok()) {
                     Some(md) => self.reply(213, &mlsx_time(md.modified().ok()))?,
                     None => self.reply(550, "Not found.")?,
                 }
             }
-            "RETR" => {
-                if !user.can_read {
-                    self.data = DataSetup::None;
-                    return self.reply(550, "Permission denied.").map(|_| false);
-                }
-                self.cmd_retr(&user, arg)?;
-            }
-            "STOR" | "APPE" => {
-                if !user.can_write {
-                    self.data = DataSetup::None;
-                    return self.reply(550, "Permission denied: you may not upload.").map(|_| false);
-                }
-                self.cmd_stor(&user, arg, cmd == "APPE")?;
-            }
+            "MFMT" => self.cmd_mfmt(arg)?,
+            "RETR" => self.cmd_retr(arg)?,
+            "STOR" | "APPE" => self.cmd_stor(arg, cmd == "APPE")?,
             "DELE" => {
-                if !user.can_delete {
-                    return self.reply(550, "Permission denied: you may not delete.").map(|_| false);
-                }
                 let v = self.resolve(arg);
-                match self.real(&user, &v) {
-                    Some(p) if p.is_file() => match fs::remove_file(&p) {
+                match self.lookup(&v) {
+                    Some(Resolved { node: Node::Real { is_mount_point: true, .. }, .. }) => self.reply(550, MOUNT_POINT_MSG)?,
+                    Some(Resolved { perms, .. }) if !perms.delete => self.reply(550, "Permission denied: you may not delete here.")?,
+                    Some(Resolved { node: Node::Real { path, .. }, .. }) if path.is_file() => match fs::remove_file(&path) {
                         Ok(()) => {
                             self.log(LogKind::Ok, format!("Deleted {v}"));
                             self.reply(250, "Deleted.")?
@@ -733,12 +847,10 @@ impl Session {
                 }
             }
             "MKD" | "XMKD" => {
-                if !user.can_write {
-                    return self.reply(550, "Permission denied.").map(|_| false);
-                }
                 let v = self.resolve(arg);
-                match self.real(&user, &v) {
-                    Some(p) => match fs::create_dir(&p) {
+                match self.lookup(&v) {
+                    Some(Resolved { perms, .. }) if !perms.write => self.reply(550, "Permission denied: you may not create folders here.")?,
+                    Some(Resolved { node: Node::Real { path, is_mount_point: false, .. }, .. }) => match fs::create_dir(&path) {
                         Ok(()) => {
                             self.log(LogKind::Ok, format!("Created folder {v}"));
                             let q = v.replace('"', "\"\"");
@@ -746,19 +858,18 @@ impl Session {
                         }
                         Err(e) => self.reply(550, &format!("Cannot create folder: {e}"))?,
                     },
-                    None => self.reply(550, "Bad folder name.")?,
+                    Some(_) => self.reply(550, "That folder already exists.")?,
+                    None => self.reply(550, "You cannot create a folder there.")?,
                 }
             }
             "RMD" | "XRMD" => {
-                if !user.can_delete {
-                    return self.reply(550, "Permission denied.").map(|_| false);
-                }
                 let v = self.resolve(arg);
-                if v == "/" {
-                    return self.reply(550, "Cannot remove your home folder.").map(|_| false);
-                }
-                match self.real(&user, &v) {
-                    Some(p) if p.is_dir() => match fs::remove_dir(&p) {
+                match self.lookup(&v) {
+                    Some(Resolved { node: Node::Real { is_mount_point: true, .. } | Node::Virtual, .. }) => {
+                        self.reply(550, MOUNT_POINT_MSG)?
+                    }
+                    Some(Resolved { perms, .. }) if !perms.delete => self.reply(550, "Permission denied: you may not delete here.")?,
+                    Some(Resolved { node: Node::Real { path, .. }, .. }) if path.is_dir() => match fs::remove_dir(&path) {
                         Ok(()) => {
                             self.log(LogKind::Ok, format!("Removed folder {v}"));
                             self.reply(250, "Removed.")?
@@ -769,13 +880,14 @@ impl Session {
                 }
             }
             "RNFR" => {
-                if !user.can_write {
-                    return self.reply(550, "Permission denied.").map(|_| false);
-                }
                 let v = self.resolve(arg);
-                match self.real(&user, &v) {
-                    Some(p) if p.exists() && v != "/" => {
-                        self.rename_from = Some(p);
+                match self.lookup(&v) {
+                    Some(Resolved { node: Node::Real { is_mount_point: true, .. } | Node::Virtual, .. }) => {
+                        self.reply(550, MOUNT_POINT_MSG)?
+                    }
+                    Some(Resolved { perms, .. }) if !perms.write => self.reply(550, "Permission denied: you may not rename here.")?,
+                    Some(Resolved { node: Node::Real { path, mount, .. }, .. }) if path.exists() => {
+                        self.rename_from = Some(RenameFrom { path, mount });
                         self.reply(350, "Ready for RNTO.")?;
                     }
                     _ => self.reply(550, "No such file or folder.")?,
@@ -786,15 +898,23 @@ impl Session {
                     return self.reply(503, "Send RNFR first.").map(|_| false);
                 };
                 let v = self.resolve(arg);
-                match self.real(&user, &v) {
-                    Some(to) if v != "/" => match fs::rename(&from, &to) {
+                match self.lookup(&v) {
+                    Some(Resolved { node: Node::Real { is_mount_point: true, .. } | Node::Virtual, .. }) => {
+                        self.reply(553, MOUNT_POINT_MSG)?
+                    }
+                    Some(Resolved { node: Node::Real { mount, .. }, .. }) if mount != from.mount => self.reply(
+                        553,
+                        "Cannot move between two different shared folders. Download and upload it instead.",
+                    )?,
+                    Some(Resolved { perms, .. }) if !perms.write => self.reply(553, "Permission denied: you may not rename here.")?,
+                    Some(Resolved { node: Node::Real { path: to, .. }, .. }) => match fs::rename(&from.path, &to) {
                         Ok(()) => {
                             self.log(LogKind::Ok, format!("Renamed to {v}"));
                             self.reply(250, "Renamed.")?
                         }
                         Err(e) => self.reply(550, &format!("Cannot rename: {e}"))?,
                     },
-                    _ => self.reply(553, "Bad name.")?,
+                    None => self.reply(553, "Bad name.")?,
                 }
             }
             "ABOR" => {
@@ -802,7 +922,13 @@ impl Session {
                 self.reply(226, "Nothing to abort.")?;
             }
             "STAT" => self.reply(211, "PuirkleFTP Server, all good.")?,
-            "SITE" => self.reply(504, "No SITE commands here.")?,
+            "SITE" => {
+                if arg.trim().to_ascii_uppercase().starts_with("CHMOD") {
+                    self.reply(200, "Permissions are not used on this Windows server.")?;
+                } else {
+                    self.reply(504, "Only SITE CHMOD is understood here (and it changes nothing).")?;
+                }
+            }
             _ => self.reply(502, "Command not implemented.")?,
         }
         Ok(false)
@@ -830,16 +956,31 @@ impl Session {
         format!("/{}", parts.join("/"))
     }
 
-    /// Map a virtual path to the real folder on this PC, never leaving the home folder.
-    fn real(&self, user: &User, virt: &str) -> Option<PathBuf> {
-        let mut p = PathBuf::from(&user.home);
-        for part in virt.split('/').filter(|p| !p.is_empty()) {
-            if part == ".." || part.contains(['\\', ':', '\0']) {
-                return None;
-            }
-            p.push(part);
+    /// The real file or folder on this PC for a virtual path, never leaving the user's folders.
+    fn real_path(&self, virt: &str) -> Option<PathBuf> {
+        match self.lookup(virt)?.node {
+            Node::Real { path, .. } => Some(path),
+            Node::Virtual => None,
         }
-        Some(p)
+    }
+
+    fn cmd_mfmt(&mut self, arg: &str) -> io::Result<()> {
+        let Some((when, name)) = arg.trim_start().split_once(' ') else {
+            return self.reply(501, "Use: MFMT YYYYMMDDHHMMSS path");
+        };
+        let Some(time) = parse_ftp_time(when) else {
+            return self.reply(501, "Bad time; use YYYYMMDDHHMMSS (UTC).");
+        };
+        let v = self.resolve(name);
+        let path = match self.lookup(&v) {
+            Some(Resolved { perms, .. }) if !perms.write => return self.reply(550, "Permission denied: you may not change files here."),
+            Some(Resolved { node: Node::Real { path, .. }, .. }) if path.is_file() => path,
+            _ => return self.reply(550, "No such file."),
+        };
+        match fs::OpenOptions::new().write(true).open(&path).and_then(|f| f.set_modified(time)) {
+            Ok(()) => self.reply(213, &format!("Modify={}; {}", mlsx_time(Some(time)), name)),
+            Err(e) => self.reply(550, &format!("Cannot change the time: {e}")),
+        }
     }
 
     // ----- data connections --------------------------------------------------
@@ -967,7 +1108,7 @@ impl Session {
 
     // ----- transfers ---------------------------------------------------------
 
-    fn cmd_list(&mut self, user: &User, cmd: &str, arg: &str) -> io::Result<()> {
+    fn cmd_list(&mut self, cmd: &str, arg: &str) -> io::Result<()> {
         // Ignore "ls"-style flags such as -la.
         let target: String = arg
             .split_whitespace()
@@ -975,47 +1116,62 @@ impl Session {
             .collect::<Vec<_>>()
             .join(" ");
         let v = self.resolve(if target.is_empty() { "." } else { &target });
-        let Some(path) = self.real(user, &v) else {
-            self.data = DataSetup::None;
-            return self.reply(550, "Bad path.");
+        let Some(Resolved { node, perms }) = self.lookup(&v) else {
+            return self.deny(550, "No such file or folder.");
         };
-        let md = match fs::metadata(&path) {
-            Ok(m) => m,
-            Err(_) => {
-                self.data = DataSetup::None;
-                return self.reply(550, "No such file or folder.");
-            }
-        };
-        if cmd == "MLSD" && !md.is_dir() {
-            self.data = DataSetup::None;
-            return self.reply(501, "Not a folder.");
+        if !perms.read {
+            return self.deny(550, "Permission denied.");
         }
-        let mut entries: Vec<(String, fs::Metadata)> = Vec::new();
-        if md.is_dir() {
-            match fs::read_dir(&path) {
-                Ok(rd) => {
-                    for e in rd.flatten() {
-                        let name = e.file_name().to_string_lossy().into_owned();
-                        if let Ok(m) = fs::metadata(e.path()) {
-                            entries.push((name, m));
+        let mut entries: Vec<(String, EntryInfo)> = Vec::new();
+        let is_dir = match &node {
+            Node::Virtual => true,
+            Node::Real { path, .. } => {
+                let md = match fs::metadata(path) {
+                    Ok(m) => m,
+                    Err(_) => return self.deny(550, "No such file or folder."),
+                };
+                if md.is_dir() {
+                    match fs::read_dir(path) {
+                        Ok(rd) => {
+                            for e in rd.flatten() {
+                                let name = e.file_name().to_string_lossy().into_owned();
+                                if let Ok(m) = fs::metadata(e.path()) {
+                                    entries.push((name, EntryInfo::of(&m)));
+                                }
+                            }
                         }
+                        Err(e) => return self.deny(550, &format!("Cannot read folder: {e}")),
                     }
+                } else {
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    entries.push((name, EntryInfo::of(&md)));
                 }
-                Err(e) => {
-                    self.data = DataSetup::None;
-                    return self.reply(550, &format!("Cannot read folder: {e}"));
-                }
+                md.is_dir()
             }
-        } else {
-            entries.push((Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), md));
+        };
+        if cmd == "MLSD" && !is_dir {
+            return self.deny(501, "Not a folder.");
         }
-        entries.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+        // Mount points inside this folder show up as folders (replacing real entries of the same name).
+        let mut kids: Vec<(String, EntryInfo, Perms)> = Vec::new();
+        if is_dir {
+            for (name, real) in self.vfs.child_mounts(&v) {
+                let info = real.and_then(|p| fs::metadata(p).ok()).map(|m| EntryInfo::of(&m)).unwrap_or_else(EntryInfo::folder);
+                let child = format!("{}/{name}", v.trim_end_matches('/'));
+                let p = self.lookup(&child).map(|r| r.perms).unwrap_or(Perms { read: true, write: false, delete: false });
+                entries.retain(|(n, _)| !n.eq_ignore_ascii_case(&name));
+                kids.push((name, EntryInfo { is_dir: true, ..info }, p));
+            }
+        }
+        let mut all: Vec<(String, EntryInfo, Perms)> = entries.into_iter().map(|(n, i)| (n, i, perms)).collect();
+        all.extend(kids);
+        all.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
         let mut out = String::new();
-        for (name, m) in &entries {
+        for (name, info, p) in &all {
             match cmd {
                 "NLST" => out.push_str(&format!("{name}\r\n")),
-                "MLSD" => out.push_str(&format!("{} {name}\r\n", mlsx_facts(m, user))),
-                _ => out.push_str(&format!("{} {name}\r\n", ls_line(m))),
+                "MLSD" => out.push_str(&format!("{} {name}\r\n", mlsx_facts(info, *p))),
+                _ => out.push_str(&format!("{} {name}\r\n", ls_line(info))),
             }
         }
         self.reply(150, "Here comes the listing.")?;
@@ -1031,23 +1187,20 @@ impl Session {
         }
     }
 
-    fn cmd_retr(&mut self, user: &User, arg: &str) -> io::Result<()> {
+    fn cmd_retr(&mut self, arg: &str) -> io::Result<()> {
         let v = self.resolve(arg);
         let offset = std::mem::take(&mut self.rest);
-        let Some(path) = self.real(user, &v).filter(|p| p.is_file()) else {
-            self.data = DataSetup::None;
-            return self.reply(550, "No such file.");
+        let path = match self.lookup(&v) {
+            Some(Resolved { perms, .. }) if !perms.read => return self.deny(550, "Permission denied."),
+            Some(Resolved { node: Node::Real { path, .. }, .. }) if path.is_file() => path,
+            _ => return self.deny(550, "No such file."),
         };
         let mut file = match fs::File::open(&path) {
             Ok(f) => f,
-            Err(e) => {
-                self.data = DataSetup::None;
-                return self.reply(550, &format!("Cannot open file: {e}"));
-            }
+            Err(e) => return self.deny(550, &format!("Cannot open file: {e}")),
         };
         if offset > 0 && file.seek(SeekFrom::Start(offset)).is_err() {
-            self.data = DataSetup::None;
-            return self.reply(550, "Cannot resume at that position.");
+            return self.deny(550, "Cannot resume at that position.");
         }
         self.reply(150, "Sending file.")?;
         let mut data = match self.open_data() {
@@ -1059,21 +1212,20 @@ impl Session {
         self.end_transfer(r, &v, false)
     }
 
-    fn cmd_stor(&mut self, user: &User, arg: &str, append: bool) -> io::Result<()> {
+    fn cmd_stor(&mut self, arg: &str, append: bool) -> io::Result<()> {
         let v = self.resolve(arg);
         let offset = std::mem::take(&mut self.rest);
-        let Some(path) = self.real(user, &v).filter(|_| v != "/") else {
-            self.data = DataSetup::None;
-            return self.reply(553, "Bad file name.");
+        let (path, perms) = match self.lookup(&v) {
+            Some(Resolved { perms, .. }) if !perms.write => return self.deny(550, "Permission denied: you may not upload here."),
+            Some(Resolved { node: Node::Real { path, is_mount_point: false, .. }, perms }) => (path, perms),
+            _ => return self.deny(553, "Bad file name."),
         };
         if path.is_dir() {
-            self.data = DataSetup::None;
-            return self.reply(553, "A folder with that name exists.");
+            return self.deny(553, "A folder with that name exists.");
         }
-        if path.exists() && !user.can_delete && !append && offset == 0 {
+        if path.exists() && !perms.delete && !append && offset == 0 {
             // Overwriting would destroy the old file: treat like delete.
-            self.data = DataSetup::None;
-            return self.reply(550, "Permission denied: you may not overwrite files.");
+            return self.deny(550, "Permission denied: you may not overwrite files.");
         }
         let opened = if append {
             fs::OpenOptions::new().create(true).append(true).open(&path)
@@ -1088,10 +1240,7 @@ impl Session {
         };
         let mut file = match opened {
             Ok(f) => f,
-            Err(e) => {
-                self.data = DataSetup::None;
-                return self.reply(550, &format!("Cannot write file: {e}"));
-            }
+            Err(e) => return self.deny(550, &format!("Cannot write file: {e}")),
         };
         self.reply(150, "Ready to receive.")?;
         let mut data = match self.open_data() {
@@ -1111,7 +1260,19 @@ impl Session {
             started: Instant::now(),
         };
         self.shared.update_session(self.id, |s| s.transfer = Some(info));
-        let mut buf = vec![0u8; 128 * 1024];
+
+        // Speed limits: the server-wide bucket is shared; the user's is this transfer's own.
+        let cfg = self.config();
+        let (user_down, user_up) = self.user.as_ref().map(|u| cfg.user_limits(u)).unwrap_or((0, 0));
+        let (global, global_rate, user_rate) = if upload {
+            (&self.shared.limit_up, cfg.max_up_kbps * 1024, user_up)
+        } else {
+            (&self.shared.limit_down, cfg.max_down_kbps * 1024, user_down)
+        };
+        global.set_rate(global_rate);
+        let mut own = Bucket::new(user_rate);
+
+        let mut buf = vec![0u8; limit::chunk_size(&[global_rate, user_rate])];
         let mut total = 0u64;
         let mut last = Instant::now();
         let result = loop {
@@ -1121,6 +1282,11 @@ impl Session {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => break Err(e),
             };
+            global.throttle(n);
+            let wait = own.take(n);
+            if !wait.is_zero() {
+                thread::sleep(wait);
+            }
             if let Err(e) = to.write_all(&buf[..n]) {
                 break Err(e);
             }
@@ -1161,22 +1327,36 @@ impl Session {
 // Listing formats
 // ---------------------------------------------------------------------------
 
-fn ls_line(md: &fs::Metadata) -> String {
-    let (kind, perm) = if md.is_dir() { ('d', "rwxr-xr-x") } else { ('-', "rw-r--r--") };
-    let size = if md.is_dir() { 0 } else { md.len() };
+/// What a listing needs to know about a file or folder.
+#[derive(Clone, Copy)]
+struct EntryInfo {
+    is_dir: bool,
+    size: u64,
+    modified: Option<SystemTime>,
+}
+
+impl EntryInfo {
+    fn of(md: &fs::Metadata) -> Self {
+        Self { is_dir: md.is_dir(), size: if md.is_dir() { 0 } else { md.len() }, modified: md.modified().ok() }
+    }
+
+    /// A folder that only exists in the user's view (mount points and the folders above them).
+    fn folder() -> Self {
+        Self { is_dir: true, size: 0, modified: None }
+    }
+}
+
+fn ls_line(e: &EntryInfo) -> String {
+    let (kind, perm) = if e.is_dir { ('d', "rwxr-xr-x") } else { ('-', "rw-r--r--") };
     // Listings use UTC, like most FTP servers; clients convert to local time.
-    let when = md
-        .modified()
-        .ok()
-        .map(chrono::DateTime::<chrono::Utc>::from)
-        .unwrap_or_else(chrono::Utc::now);
+    let when = e.modified.map(chrono::DateTime::<chrono::Utc>::from).unwrap_or_else(chrono::Utc::now);
     let six_months = chrono::Duration::days(180);
     let date = if chrono::Utc::now().signed_duration_since(when) < six_months {
         when.format("%b %d %H:%M").to_string()
     } else {
         when.format("%b %d  %Y").to_string()
     };
-    format!("{kind}{perm} 1 ftp ftp {size:>13} {date}")
+    format!("{kind}{perm} 1 ftp ftp {:>13} {date}", e.size)
 }
 
 fn mlsx_time(t: Option<SystemTime>) -> String {
@@ -1184,30 +1364,30 @@ fn mlsx_time(t: Option<SystemTime>) -> String {
     chrono::DateTime::<chrono::Utc>::from(t).format("%Y%m%d%H%M%S").to_string()
 }
 
-fn mlsx_facts(md: &fs::Metadata, user: &User) -> String {
+fn mlsx_facts(e: &EntryInfo, p: Perms) -> String {
     let mut perm = String::new();
-    if md.is_dir() {
-        if user.can_read {
+    if e.is_dir {
+        if p.read {
             perm.push_str("el");
         }
-        if user.can_write {
+        if p.write {
             perm.push_str("cmf");
         }
-        if user.can_delete {
+        if p.delete {
             perm.push_str("dp");
         }
-        format!("type=dir;modify={};perm={perm};", mlsx_time(md.modified().ok()))
+        format!("type=dir;modify={};perm={perm};", mlsx_time(e.modified))
     } else {
-        if user.can_read {
+        if p.read {
             perm.push('r');
         }
-        if user.can_write {
+        if p.write {
             perm.push_str("awf");
         }
-        if user.can_delete {
+        if p.delete {
             perm.push('d');
         }
-        format!("type=file;size={};modify={};perm={perm};", md.len(), mlsx_time(md.modified().ok()))
+        format!("type=file;size={};modify={};perm={perm};", e.size, mlsx_time(e.modified))
     }
 }
 
@@ -1218,10 +1398,19 @@ mod tests {
     #[test]
     fn listing_parses_with_suppaftp() {
         let md = fs::metadata(std::env::current_exe().unwrap()).unwrap();
-        let line = format!("{} my file.bin", ls_line(&md));
+        let line = format!("{} my file.bin", ls_line(&EntryInfo::of(&md)));
         let f: suppaftp::list::File = line.parse().unwrap();
         assert_eq!(f.name(), "my file.bin");
         assert_eq!(f.size() as u64, md.len());
         assert!(!f.is_directory());
+    }
+
+    #[test]
+    fn ftp_times() {
+        let t = parse_ftp_time("20200102030405").unwrap();
+        assert_eq!(mlsx_time(Some(t)), "20200102030405");
+        assert_eq!(mlsx_time(parse_ftp_time("19991231235959.123")), "19991231235959");
+        assert!(parse_ftp_time("2020010203040").is_none());
+        assert!(parse_ftp_time("20201301000000").is_none());
     }
 }

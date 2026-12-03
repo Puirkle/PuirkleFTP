@@ -1,9 +1,9 @@
-//! Background workers. Two threads, each with its own connection:
+//! Background workers, each with its own connection:
 //!
 //! * the **browse** worker lists folders and does quick operations
-//!   (mkdir / rename / delete), so the UI never freezes;
-//! * the **transfer** worker runs the upload / download queue one job at a time,
-//!   so browsing keeps working while big files are moving.
+//!   (mkdir / rename / delete / search / permissions), so the UI never freezes;
+//! * the **transfer pool** runs the upload / download queue with several
+//!   connections at once, so browsing keeps working while big files are moving.
 //!
 //! Both work the same for FTP, FTPS and SFTP via [`Remote`].
 
@@ -13,9 +13,10 @@ use crate::remote::{connect, RResult, Remote};
 use std::fs;
 use std::io::{self, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -33,6 +34,10 @@ pub enum BrowseCmd {
     /// (full path, is_dir)
     Delete(Vec<(String, bool)>),
     Rename { from: String, to: String },
+    /// Find files and folders under `root` whose name matches `pattern`.
+    Search { root: String, pattern: String, cancel: Arc<AtomicBool> },
+    /// Change permissions, e.g. mode 0o644. With `recursive`, also everything inside folders.
+    Chmod { items: Vec<(String, bool)>, mode: u32, recursive: bool },
 }
 
 pub enum BrowseEvent {
@@ -41,6 +46,9 @@ pub enum BrowseEvent {
     Listing { path: String, entries: Vec<FileEntry> },
     /// Sub-folders of `path`, for the directory tree.
     Children { path: String, dirs: Vec<String> },
+    /// Search results so far (full path, entry).
+    SearchHits(Vec<(String, FileEntry)>),
+    SearchDone { searched: usize, cancelled: bool },
     Info(String),
     Success(String),
     Error(String),
@@ -139,8 +147,67 @@ impl BrowseWorker {
         }
     }
 
+    /// Walk folders below `root`, reporting matches in small batches.
+    fn search(&mut self, root: String, pattern: String, cancel: Arc<AtomicBool>) {
+        let mut todo = vec![root];
+        let mut hits = Vec::new();
+        let mut searched = 0usize;
+        let mut last = Instant::now();
+        while let Some(dir) = todo.pop() {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let Ok((_, entries)) = self.run_op(|c| c.list(&dir)) else { continue };
+            searched += 1;
+            for e in entries {
+                let path = join_remote(&dir, &e.name);
+                if e.is_dir && !e.is_link {
+                    todo.push(path.clone());
+                }
+                if name_matches(&pattern, &e.name) {
+                    hits.push((path, e));
+                }
+            }
+            if !hits.is_empty() && last.elapsed() > Duration::from_millis(250) {
+                last = Instant::now();
+                self.send(BrowseEvent::SearchHits(std::mem::take(&mut hits)));
+            }
+        }
+        if !hits.is_empty() {
+            self.send(BrowseEvent::SearchHits(hits));
+        }
+        self.send(BrowseEvent::SearchDone { searched, cancelled: cancel.load(Ordering::Relaxed) });
+    }
+
+    fn chmod_tree(&mut self, path: &str, is_dir: bool, mode: u32, recursive: bool) -> Result<usize, String> {
+        let mut n = 0;
+        if is_dir && recursive {
+            let (_, entries) = self.run_op(|c| c.list(path))?;
+            for e in entries {
+                let child = join_remote(path, &e.name);
+                n += self.chmod_tree(&child, e.is_dir && !e.is_link, mode, true)?;
+            }
+        }
+        self.run_op(|c| c.chmod(path, mode))?;
+        Ok(n + 1)
+    }
+
     fn run(mut self, rx: Receiver<BrowseCmd>) {
-        while let Ok(cmd) = rx.recv() {
+        loop {
+            // Wake up now and then to keep an idle connection from being closed by the server.
+            let cmd = match rx.recv_timeout(Duration::from_secs(40)) {
+                Ok(c) => c,
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Some(c) = self.conn.as_mut() {
+                        if c.noop().is_err() {
+                            // It died; quietly reconnect next time it's needed.
+                            self.conn = None;
+                        }
+                    }
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
             match cmd {
                 BrowseCmd::Connect(site) => {
                     self.close();
@@ -202,16 +269,37 @@ impl BrowseWorker {
                     self.report(r, format!("Renamed {from} → {to}"), "Could not rename");
                     self.refresh();
                 }
+                BrowseCmd::Search { root, pattern, cancel } => self.search(root, pattern, cancel),
+                BrowseCmd::Chmod { items, mode, recursive } => {
+                    let mut total = 0;
+                    for (p, is_dir) in items {
+                        match self.chmod_tree(&p, is_dir, mode, recursive) {
+                            Ok(n) => total += n,
+                            Err(e) => self.send(BrowseEvent::Error(format!("Could not change permissions of {p}: {e}"))),
+                        }
+                    }
+                    if total > 0 {
+                        self.send(BrowseEvent::Success(format!(
+                            "Permissions set to {mode:03o} on {total} item(s)"
+                        )));
+                    }
+                    self.refresh();
+                }
             }
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Transfer worker
+// Transfer pool
 // ---------------------------------------------------------------------------
+//
+// Each server tab has a pool of up to N workers, each with its own connection.
+// A queued job (file or folder) is first *planned* (folders are listed), then
+// every file in it becomes its own piece of work, so the files of one big folder
+// are copied in parallel too.
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Direction {
     Upload,
     Download,
@@ -228,12 +316,6 @@ pub struct Job {
     pub cancel: Arc<AtomicBool>,
 }
 
-pub enum TransferCmd {
-    SetSite(Option<Site>),
-    SetExistsAction(ExistsAction),
-    Run(Job),
-}
-
 /// The user's answer to [`TransferEvent::AskExists`].
 pub struct ExistsAnswer {
     pub action: ExistsAction,
@@ -244,8 +326,10 @@ pub struct ExistsAnswer {
 pub enum TransferEvent {
     Started { id: u64 },
     Progress { id: u64, done: u64, total: u64, current: String, index: usize, count: usize },
-    /// The target already exists: the worker waits for an [`ExistsAnswer`].
-    AskExists { id: u64, direction: Direction, target: String, source_size: u64, target_size: u64 },
+    /// The target already exists: a worker waits for [`TransferShared::answer`] with `ask`.
+    AskExists { ask: u64, id: u64, direction: Direction, target: String, source_size: u64, target_size: u64 },
+    /// A question is no longer needed (answered by an "always" choice elsewhere, or cancelled).
+    AskClosed { ask: u64 },
     /// The user ticked "always" in the ask dialog.
     ExistsDefaultChanged(ExistsAction),
     Finished { id: u64, direction: Direction, files: usize, skipped: usize },
@@ -253,33 +337,143 @@ pub enum TransferEvent {
     Cancelled { id: u64 },
 }
 
-pub struct TransferHandle {
-    pub tx: Sender<TransferCmd>,
-    pub rx: Receiver<TransferEvent>,
-    pub answer: Sender<ExistsAnswer>,
+/// Settings and channels shared by every pool (every tab).
+pub struct TransferShared {
+    exists: Mutex<ExistsAction>,
+    parallel: AtomicUsize,
+    preserve_times: AtomicBool,
+    answers: Mutex<HashMap<u64, ExistsAnswer>>,
+    next_ask: AtomicU64,
+    events: Mutex<Sender<TransferEvent>>,
+    ctx: eframe::egui::Context,
 }
 
-pub fn spawn_transfer(ctx: eframe::egui::Context) -> TransferHandle {
-    let (cmd_tx, cmd_rx) = channel();
-    let (ev_tx, ev_rx) = channel();
-    let (ans_tx, ans_rx) = channel();
-    thread::Builder::new()
-        .name("transfer".into())
-        .spawn(move || {
-            TransferWorker {
-                site: None,
-                conn: None,
-                exists: ExistsAction::Ask,
-                answers: ans_rx,
-                tx: ev_tx,
-                ctx,
-            }
-            .run(cmd_rx)
-        })
-        .expect("spawn transfer thread");
-    TransferHandle { tx: cmd_tx, rx: ev_rx, answer: ans_tx }
+impl TransferShared {
+    pub fn new(ctx: eframe::egui::Context) -> (Arc<Self>, Receiver<TransferEvent>) {
+        let (tx, rx) = channel();
+        let s = TransferShared {
+            exists: Mutex::new(ExistsAction::Ask),
+            parallel: AtomicUsize::new(2),
+            preserve_times: AtomicBool::new(true),
+            answers: Mutex::new(HashMap::new()),
+            next_ask: AtomicU64::new(1),
+            events: Mutex::new(tx),
+            ctx,
+        };
+        (Arc::new(s), rx)
+    }
+
+    pub fn set_exists(&self, a: ExistsAction) {
+        *lock(&self.exists) = a;
+    }
+
+    fn exists(&self) -> ExistsAction {
+        *lock(&self.exists)
+    }
+
+    /// How many files may be copied at the same time (per server tab).
+    pub fn set_parallel(&self, n: usize) {
+        self.parallel.store(n.clamp(1, 10), Ordering::Relaxed);
+    }
+
+    pub fn set_preserve_times(&self, on: bool) {
+        self.preserve_times.store(on, Ordering::Relaxed);
+    }
+
+    pub fn answer(&self, ask: u64, a: ExistsAnswer) {
+        lock(&self.answers).insert(ask, a);
+    }
+
+    fn send(&self, ev: TransferEvent) {
+        let _ = lock(&self.events).send(ev);
+        self.ctx.request_repaint();
+    }
 }
 
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The transfer workers for one server tab.
+pub struct TransferPool {
+    inner: Arc<PoolInner>,
+}
+
+struct PoolInner {
+    shared: Arc<TransferShared>,
+    /// (generation, site): workers reconnect when the generation changes.
+    site: Mutex<(u64, Option<Site>)>,
+    queue: Mutex<PoolQueue>,
+    cv: Condvar,
+}
+
+#[derive(Default)]
+struct PoolQueue {
+    work: VecDeque<Work>,
+    workers: usize,
+    closed: bool,
+}
+
+enum Work {
+    Plan(Arc<Job>),
+    File(Arc<JobRun>, usize),
+}
+
+/// A job that has been planned and whose files are being copied.
+struct JobRun {
+    job: Arc<Job>,
+    files: Vec<FileTask>,
+    total: u64,
+    done: AtomicU64,
+    finished: AtomicUsize,
+    ok: AtomicUsize,
+    skipped: AtomicUsize,
+    errors: Mutex<Vec<String>>,
+}
+
+impl TransferPool {
+    pub fn new(shared: Arc<TransferShared>) -> Self {
+        TransferPool {
+            inner: Arc::new(PoolInner {
+                shared,
+                site: Mutex::new((0, None)),
+                queue: Mutex::new(PoolQueue::default()),
+                cv: Condvar::new(),
+            }),
+        }
+    }
+
+    pub fn set_site(&self, site: Option<Site>) {
+        let mut s = lock(&self.inner.site);
+        s.0 += 1;
+        s.1 = site;
+    }
+
+    pub fn run(&self, job: Job) {
+        let mut q = lock(&self.inner.queue);
+        q.work.push_back(Work::Plan(Arc::new(job)));
+        let want = self.inner.shared.parallel.load(Ordering::Relaxed).max(1);
+        while q.workers < want {
+            let idx = q.workers;
+            q.workers += 1;
+            let inner = self.inner.clone();
+            let _ = thread::Builder::new().name(format!("transfer-{idx}")).spawn(move || {
+                Worker { idx, inner, conn: None, gen: 0 }.run()
+            });
+        }
+        drop(q);
+        self.inner.cv.notify_all();
+    }
+}
+
+impl Drop for TransferPool {
+    fn drop(&mut self) {
+        lock(&self.inner.queue).closed = true;
+        self.inner.cv.notify_all();
+    }
+}
+
+#[derive(Clone)]
 struct FileTask {
     local: PathBuf,
     remote: String,
@@ -293,11 +487,6 @@ struct Plan {
     files: Vec<FileTask>,
 }
 
-enum Outcome {
-    Done { files: usize, skipped: usize },
-    Cancelled,
-}
-
 /// What to do with one file after checking whether the target exists.
 enum Decision {
     Copy { offset: u64 },
@@ -305,73 +494,126 @@ enum Decision {
     Cancel,
 }
 
-struct TransferWorker {
-    site: Option<Site>,
+struct Worker {
+    idx: usize,
+    inner: Arc<PoolInner>,
     conn: Option<Remote>,
-    exists: ExistsAction,
-    answers: Receiver<ExistsAnswer>,
-    tx: Sender<TransferEvent>,
-    ctx: eframe::egui::Context,
+    gen: u64,
 }
 
-impl TransferWorker {
-    fn send(&self, ev: TransferEvent) {
-        let _ = self.tx.send(ev);
-        self.ctx.request_repaint();
+impl Worker {
+    fn shared(&self) -> &TransferShared {
+        &self.inner.shared
     }
 
     fn ensure(&mut self) -> Result<&mut Remote, String> {
+        let (gen, site) = {
+            let s = lock(&self.inner.site);
+            (s.0, s.1.clone())
+        };
+        if gen != self.gen {
+            self.gen = gen;
+            if let Some(c) = self.conn.take() {
+                c.quit();
+            }
+        }
         if self.conn.is_none() {
-            let site = self.site.as_ref().ok_or_else(|| "Not connected".to_string())?;
-            let (c, _) = connect(site)?;
+            let site = site.ok_or_else(|| "Not connected".to_string())?;
+            let (c, _) = connect(&site)?;
             self.conn = Some(c);
         }
         Ok(self.conn.as_mut().expect("connection present"))
     }
 
-    fn run(mut self, rx: Receiver<TransferCmd>) {
-        while let Ok(cmd) = rx.recv() {
-            match cmd {
-                TransferCmd::SetSite(site) => {
-                    if let Some(c) = self.conn.take() {
-                        c.quit();
+    fn run(mut self) {
+        loop {
+            let work = {
+                let mut q = lock(&self.inner.queue);
+                loop {
+                    if q.closed {
+                        drop(q);
+                        if let Some(c) = self.conn.take() {
+                            c.quit();
+                        }
+                        return;
                     }
-                    self.site = site;
-                }
-                TransferCmd::SetExistsAction(a) => self.exists = a,
-                TransferCmd::Run(job) => {
-                    if job.cancel.load(Ordering::SeqCst) {
-                        self.send(TransferEvent::Cancelled { id: job.id });
-                        continue;
+                    let allowed = self.idx < self.inner.shared.parallel.load(Ordering::Relaxed).max(1);
+                    if allowed {
+                        if let Some(w) = q.work.pop_front() {
+                            break w;
+                        }
                     }
-                    self.send(TransferEvent::Started { id: job.id });
-                    let ev = match self.run_job(&job) {
-                        Ok(Outcome::Done { files, skipped }) => TransferEvent::Finished {
-                            id: job.id,
-                            direction: job.direction,
-                            files,
-                            skipped,
-                        },
-                        Ok(Outcome::Cancelled) => TransferEvent::Cancelled { id: job.id },
-                        Err(error) => TransferEvent::Failed { id: job.id, error },
-                    };
-                    self.send(ev);
+                    let (g, _) = self
+                        .inner
+                        .cv
+                        .wait_timeout(q, Duration::from_secs(1))
+                        .unwrap_or_else(|e| e.into_inner());
+                    q = g;
+                    // Idle and not needed right now: let the connection go.
+                    if !allowed && self.conn.is_some() {
+                        drop(q);
+                        if let Some(c) = self.conn.take() {
+                            c.quit();
+                        }
+                        q = lock(&self.inner.queue);
+                    }
                 }
+            };
+            match work {
+                Work::Plan(job) => self.plan(job),
+                Work::File(run, i) => self.file(&run, i),
             }
         }
     }
 
-    fn run_job(&mut self, job: &Job) -> Result<Outcome, String> {
+    fn plan(&mut self, job: Arc<Job>) {
+        let id = job.id;
+        if job.cancel.load(Ordering::SeqCst) {
+            self.shared().send(TransferEvent::Cancelled { id });
+            return;
+        }
+        self.shared().send(TransferEvent::Started { id });
+        match self.make_plan(&job) {
+            Err(error) => self.shared().send(TransferEvent::Failed { id, error }),
+            Ok(plan) if plan.files.is_empty() => {
+                self.shared().send(TransferEvent::Finished { id, direction: job.direction, files: 0, skipped: 0 })
+            }
+            Ok(plan) => {
+                let total = plan.files.iter().map(|f| f.size).sum();
+                let count = plan.files.len();
+                self.shared().send(TransferEvent::Progress { id, done: 0, total, current: String::new(), index: 0, count });
+                let run = Arc::new(JobRun {
+                    job,
+                    files: plan.files,
+                    total,
+                    done: AtomicU64::new(0),
+                    finished: AtomicUsize::new(0),
+                    ok: AtomicUsize::new(0),
+                    skipped: AtomicUsize::new(0),
+                    errors: Mutex::new(Vec::new()),
+                });
+                {
+                    let mut q = lock(&self.inner.queue);
+                    // Front of the queue, in order: finish this job before starting the next.
+                    for i in (0..count).rev() {
+                        q.work.push_front(Work::File(run.clone(), i));
+                    }
+                }
+                self.inner.cv.notify_all();
+            }
+        }
+    }
+
+    fn make_plan(&mut self, job: &Job) -> Result<Plan, String> {
         // 1. Work out every file and folder involved (retry once on a stale connection).
-        let mut plan = Plan::default();
         let mut last_err = String::new();
-        let mut planned = false;
+        let mut plan = None;
         for _ in 0..2 {
-            plan = Plan::default();
+            let mut p = Plan::default();
             let c = self.ensure()?;
-            match build_plan(c, job, &mut plan) {
+            match build_plan(c, job, &mut p) {
                 Ok(()) => {
-                    planned = true;
+                    plan = Some(p);
                     break;
                 }
                 Err(e) => {
@@ -380,10 +622,7 @@ impl TransferWorker {
                 }
             }
         }
-        if !planned {
-            return Err(last_err);
-        }
-
+        let plan = plan.ok_or(last_err)?;
         // 2. Create folders.
         for (local_dir, remote_dir) in &plan.dirs {
             match job.direction {
@@ -396,108 +635,129 @@ impl TransferWorker {
                 }
             }
         }
+        Ok(plan)
+    }
 
-        // 3. Copy files with progress.
-        let total: u64 = plan.files.iter().map(|f| f.size).sum();
-        let count = plan.files.len();
+    fn file(&mut self, run: &Arc<JobRun>, i: usize) {
+        let job = run.job.clone();
+        let task = &run.files[i];
+        let count = run.files.len();
         let id = job.id;
-        let mut done: u64 = 0;
-        let mut ok_files = 0usize;
-        let mut skipped = 0usize;
-        let mut errors: Vec<String> = Vec::new();
-
-        for (i, task) in plan.files.iter().enumerate() {
-            if job.cancel.load(Ordering::SeqCst) {
-                return Ok(Outcome::Cancelled);
-            }
-            let current = file_name_of(&task.remote);
-            self.send(TransferEvent::Progress {
-                id,
-                done,
-                total,
-                current: current.clone(),
-                index: i + 1,
-                count,
-            });
-
-            let decision = match self.decide(job, task) {
-                Ok(d) => d,
+        if !job.cancel.load(Ordering::SeqCst) {
+            match self.copy_file(run, task) {
+                Ok(Some(true)) => {
+                    run.ok.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(Some(false)) => {
+                    run.skipped.fetch_add(1, Ordering::SeqCst);
+                    run.done.fetch_add(task.size, Ordering::SeqCst);
+                }
+                Ok(None) => job.cancel.store(true, Ordering::SeqCst),
                 Err(e) => {
                     self.conn = None;
-                    errors.push(format!("{current}: {e}"));
-                    continue;
-                }
-            };
-            let offset = match decision {
-                Decision::Cancel => return Ok(Outcome::Cancelled),
-                Decision::Skip => {
-                    skipped += 1;
-                    done += task.size;
-                    continue;
-                }
-                Decision::Copy { offset } => offset,
-            };
-            done += offset;
-
-            let tx = self.tx.clone();
-            let ctx = self.ctx.clone();
-            let mut last_emit = Instant::now();
-            let result = match self.ensure() {
-                Ok(c) => {
-                    let mut on_bytes = |n: u64| {
-                        done += n;
-                        if last_emit.elapsed() >= Duration::from_millis(100) {
-                            last_emit = Instant::now();
-                            let _ = tx.send(TransferEvent::Progress {
-                                id,
-                                done,
-                                total,
-                                current: current.clone(),
-                                index: i + 1,
-                                count,
-                            });
-                            ctx.request_repaint();
-                        }
-                    };
-                    transfer_one(c, job.direction, task, offset, &job.cancel, &mut on_bytes)
-                }
-                Err(e) => Err(e),
-            };
-
-            match result {
-                Ok(true) => ok_files += 1,
-                Ok(false) => {
-                    // Cancelled mid-file: the data connection is in an unknown state.
-                    self.conn = None;
-                    return Ok(Outcome::Cancelled);
-                }
-                Err(e) => {
-                    self.conn = None;
-                    errors.push(format!("{current}: {e}"));
+                    lock(&run.errors).push(format!("{}: {e}", file_name_of(&task.remote)));
                 }
             }
         }
-
-        self.send(TransferEvent::Progress {
-            id,
-            done: total.max(done),
-            total,
-            current: String::new(),
-            index: count,
-            count,
-        });
-
-        if errors.is_empty() {
-            Ok(Outcome::Done { files: ok_files, skipped })
-        } else if count == 1 {
-            Err(errors.remove(0))
-        } else {
-            Err(format!(
-                "{} of {} files failed. First error — {}",
-                errors.len(),
+        let fin = run.finished.fetch_add(1, Ordering::SeqCst) + 1;
+        if fin < count {
+            self.shared().send(TransferEvent::Progress {
+                id,
+                done: run.done.load(Ordering::SeqCst),
+                total: run.total,
+                current: String::new(),
+                index: fin,
                 count,
-                errors[0]
-            ))
+            });
+            return;
+        }
+        // Last file of the job: report the result.
+        let ev = if job.cancel.load(Ordering::SeqCst) {
+            TransferEvent::Cancelled { id }
+        } else {
+            let mut errors = std::mem::take(&mut *lock(&run.errors));
+            let (files, skipped) = (run.ok.load(Ordering::SeqCst), run.skipped.load(Ordering::SeqCst));
+            self.shared().send(TransferEvent::Progress {
+                id,
+                done: run.total,
+                total: run.total,
+                current: String::new(),
+                index: count,
+                count,
+            });
+            if errors.is_empty() {
+                TransferEvent::Finished { id, direction: job.direction, files, skipped }
+            } else if count == 1 {
+                TransferEvent::Failed { id, error: errors.remove(0) }
+            } else {
+                TransferEvent::Failed {
+                    id,
+                    error: format!("{} of {} files failed. First error — {}", errors.len(), count, errors[0]),
+                }
+            }
+        };
+        self.shared().send(ev);
+    }
+
+    /// Ok(Some(true)) copied, Ok(Some(false)) skipped, Ok(None) cancelled.
+    fn copy_file(&mut self, run: &JobRun, task: &FileTask) -> Result<Option<bool>, String> {
+        let job = &run.job;
+        let offset = match self.decide(job, task)? {
+            Decision::Cancel => return Ok(None),
+            Decision::Skip => return Ok(Some(false)),
+            Decision::Copy { offset } => offset,
+        };
+        run.done.fetch_add(offset, Ordering::SeqCst);
+        let (id, total, count) = (job.id, run.total, run.files.len());
+        let current = file_name_of(&task.remote);
+        let shared = self.inner.shared.clone();
+        let limiter = match job.direction {
+            Direction::Download => crate::limit::download(),
+            Direction::Upload => crate::limit::upload(),
+        };
+        let cancel = job.cancel.clone();
+        let mut last_emit = Instant::now() - Duration::from_secs(1);
+        let mut on_bytes = |n: u64| {
+            let done = run.done.fetch_add(n, Ordering::SeqCst) + n;
+            if last_emit.elapsed() >= Duration::from_millis(100) {
+                last_emit = Instant::now();
+                shared.send(TransferEvent::Progress {
+                    id,
+                    done,
+                    total,
+                    current: current.clone(),
+                    index: run.finished.load(Ordering::SeqCst) + 1,
+                    count,
+                });
+            }
+            limiter.take(n, &cancel);
+        };
+        let c = self.ensure()?;
+        let finished = transfer_one(c, job.direction, task, offset, &job.cancel, &mut on_bytes)?;
+        if !finished {
+            // Cancelled mid-file: the data connection is in an unknown state.
+            self.conn = None;
+            return Ok(None);
+        }
+        if self.shared().preserve_times.load(Ordering::Relaxed) {
+            let _ = self.keep_time(job.direction, task);
+        }
+        Ok(Some(true))
+    }
+
+    /// Give the copy the same "modified" time as the original (best effort).
+    fn keep_time(&mut self, direction: Direction, task: &FileTask) -> Result<(), String> {
+        let c = self.ensure()?;
+        match direction {
+            Direction::Download => {
+                let t = c.mtime(&task.remote).ok_or("no time")?;
+                let f = fs::OpenOptions::new().write(true).open(&task.local).map_err(|e| e.to_string())?;
+                f.set_modified(t).map_err(|e| e.to_string())
+            }
+            Direction::Upload => {
+                let t = fs::metadata(&task.local).and_then(|m| m.modified()).map_err(|e| e.to_string())?;
+                c.set_mtime(&task.remote, t).map_err(|e| e.msg)
+            }
         }
     }
 
@@ -517,15 +777,16 @@ impl TransferWorker {
             return Ok(Decision::Copy { offset: 0 });
         };
 
-        let mut action = self.exists;
+        let mut action = self.shared().exists();
         if action == ExistsAction::Ask {
-            // Drop any stale answers, then ask.
-            while self.answers.try_recv().is_ok() {}
+            let shared = self.inner.shared.clone();
+            let ask = shared.next_ask.fetch_add(1, Ordering::SeqCst);
             let target = match job.direction {
                 Direction::Download => task.local.display().to_string(),
                 Direction::Upload => task.remote.clone(),
             };
-            self.send(TransferEvent::AskExists {
+            shared.send(TransferEvent::AskExists {
+                ask,
                 id: job.id,
                 direction: job.direction,
                 target,
@@ -534,20 +795,25 @@ impl TransferWorker {
             });
             loop {
                 if job.cancel.load(Ordering::SeqCst) {
+                    shared.send(TransferEvent::AskClosed { ask });
                     return Ok(Decision::Cancel);
                 }
-                match self.answers.recv_timeout(Duration::from_millis(200)) {
-                    Ok(ans) => {
-                        action = ans.action;
-                        if ans.always && action != ExistsAction::Ask {
-                            self.exists = action;
-                            self.send(TransferEvent::ExistsDefaultChanged(action));
-                        }
-                        break;
+                if let Some(ans) = lock(&shared.answers).remove(&ask) {
+                    action = ans.action;
+                    if ans.always && action != ExistsAction::Ask {
+                        shared.set_exists(action);
+                        shared.send(TransferEvent::ExistsDefaultChanged(action));
                     }
-                    Err(RecvTimeoutError::Timeout) => continue,
-                    Err(RecvTimeoutError::Disconnected) => return Ok(Decision::Cancel),
+                    break;
                 }
+                // Another question was answered with "always": use that.
+                let now = shared.exists();
+                if now != ExistsAction::Ask {
+                    action = now;
+                    shared.send(TransferEvent::AskClosed { ask });
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
             }
         }
         Ok(match action {
@@ -677,6 +943,37 @@ fn transfer_one(
     }
 }
 
+/// Simple wildcard match (`*` and `?`), case-insensitive. Without wildcards,
+/// the pattern matches any name that contains it.
+pub fn name_matches(pattern: &str, name: &str) -> bool {
+    let p: Vec<char> = pattern.to_lowercase().chars().collect();
+    let n: Vec<char> = name.to_lowercase().chars().collect();
+    if !p.iter().any(|c| *c == '*' || *c == '?') {
+        return name.to_lowercase().contains(&pattern.to_lowercase());
+    }
+    let (mut pi, mut ni, mut star, mut mark) = (0, 0, None, 0);
+    while ni < n.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
+            pi += 1;
+            ni += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            mark = ni;
+            pi += 1;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            mark += 1;
+            ni = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -690,6 +987,15 @@ mod tests {
         assert_eq!(parent_remote("/pub"), Some("/".into()));
         assert_eq!(parent_remote("/"), None);
         assert_eq!(file_name_of("/pub/file.txt"), "file.txt");
+    }
+
+    #[test]
+    fn wildcards() {
+        assert!(name_matches("*.txt", "Notes.TXT"));
+        assert!(name_matches("re?ort*", "report-2024.pdf"));
+        assert!(!name_matches("*.txt", "a.txt.bak"));
+        assert!(name_matches("port", "Report.pdf"));
+        assert!(!name_matches("a?c", "abbc"));
     }
 
     #[test]
@@ -751,8 +1057,9 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("puirkle_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
-        let t = spawn_transfer(ctx);
-        t.tx.send(TransferCmd::SetSite(Some(site))).unwrap();
+        let (shared, trx) = TransferShared::new(ctx);
+        let pool = TransferPool::new(shared.clone());
+        pool.set_site(Some(site));
         let cancel = Arc::new(AtomicBool::new(false));
         let job = |id, direction, local: PathBuf, remote: &str| Job {
             id,
@@ -763,31 +1070,30 @@ mod tests {
             force_overwrite: false,
             cancel: cancel.clone(),
         };
-        t.tx.send(TransferCmd::Run(job(1, Direction::Download, tmp.join("pub"), &pub_dir))).unwrap();
+        pool.run(job(1, Direction::Download, tmp.join("pub"), &pub_dir));
         let finish = |rx: &Receiver<TransferEvent>, answer: Option<ExistsAction>| loop {
             match rx.recv_timeout(wait).unwrap() {
                 TransferEvent::Finished { files, skipped, .. } => return (files, skipped),
                 TransferEvent::Failed { error, .. } => panic!("transfer failed: {error}"),
-                TransferEvent::AskExists { .. } => t
-                    .answer
-                    .send(ExistsAnswer { action: answer.expect("unexpected ask"), always: false })
-                    .unwrap(),
+                TransferEvent::AskExists { ask, .. } => {
+                    shared.answer(ask, ExistsAnswer { action: answer.expect("unexpected ask"), always: false })
+                }
                 _ => {}
             }
         };
-        assert_eq!(finish(&t.rx, None), (2, 0));
+        assert_eq!(finish(&trx, None), (2, 0));
         let big_path = tmp.join("pub").join("sub").join("big.bin");
         let big = fs::read(&big_path).unwrap();
         assert_eq!(big.len(), 5 * 1024 * 1024);
 
         // Resume: cut the local copy in half and download again with "Resume".
         fs::write(&big_path, &big[..big.len() / 2]).unwrap();
-        t.tx.send(TransferCmd::Run(job(2, Direction::Download, tmp.join("pub"), &pub_dir))).unwrap();
-        assert_eq!(finish(&t.rx, Some(ExistsAction::Resume)), (1, 1));
+        pool.run(job(2, Direction::Download, tmp.join("pub"), &pub_dir));
+        assert_eq!(finish(&trx, Some(ExistsAction::Resume)), (1, 1));
         assert_eq!(fs::read(&big_path).unwrap(), big);
 
-        t.tx.send(TransferCmd::Run(job(3, Direction::Upload, tmp.join("pub"), &uploaded))).unwrap();
-        assert_eq!(finish(&t.rx, Some(ExistsAction::Overwrite)).0, 2);
+        pool.run(job(3, Direction::Upload, tmp.join("pub"), &uploaded));
+        assert_eq!(finish(&trx, Some(ExistsAction::Overwrite)).0, 2);
 
         // Verify, rename and delete via the browse worker
         btx.send(BrowseCmd::List(join_remote(&uploaded, "sub"))).unwrap();
@@ -806,6 +1112,134 @@ mod tests {
             BrowseEvent::Error(e) => panic!("delete failed: {e}"),
             _ => panic!("unexpected event"),
         }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn proxy_from_env() {
+        if let Ok(spec) = std::env::var("PUIRKLE_TEST_PROXY") {
+            let parts: Vec<&str> = spec.split(':').collect();
+            let kind = if parts[0] == "http" { crate::model::ProxyKind::Http } else { crate::model::ProxyKind::Socks5 };
+            crate::net::set_proxy(&crate::model::Proxy {
+                kind,
+                host: parts[1].into(),
+                port: parts[2].parse().unwrap(),
+                user: parts.get(3).unwrap_or(&"").to_string(),
+                password: parts.get(4).unwrap_or(&"").to_string(),
+            });
+        }
+    }
+
+    fn wait_job(rx: &Receiver<TransferEvent>, id: u64) -> (usize, usize) {
+        loop {
+            match rx.recv_timeout(Duration::from_secs(60)).unwrap() {
+                TransferEvent::Finished { id: i, files, skipped, .. } if i == id => return (files, skipped),
+                TransferEvent::Failed { id: i, error } if i == id => panic!("transfer failed: {error}"),
+                TransferEvent::AskExists { .. } => panic!("unexpected ask"),
+                _ => {}
+            }
+        }
+    }
+
+    /// Parallel transfers, kept dates, permissions, search, keep-alive and speed limits
+    /// against a real server (same setup as `live_server_roundtrip`;
+    /// `PUIRKLE_TEST_PROXY=socks5:host:port` or `http:host:port` to go through a proxy).
+    #[test]
+    #[ignore]
+    fn live_features() {
+        let proto = match std::env::var("PUIRKLE_TEST_PROTO").as_deref() {
+            Ok("sftp") => Protocol::Sftp,
+            Ok("ftps-insecure") => Protocol::FtpsInsecure,
+            _ => Protocol::Ftp,
+        };
+        let mut site = site_from_env("PUIRKLE_TEST_FTP", proto);
+        site.active_mode = std::env::var("PUIRKLE_TEST_ACTIVE").is_ok();
+        proxy_from_env();
+        let ctx = eframe::egui::Context::default();
+        let (mut c, _) = connect(&site).expect("connect");
+        let home = c.home();
+        c.noop().expect("noop");
+
+        // Local folder with files dated 2020-01-02 03:04:05 UTC.
+        let old = std::time::UNIX_EPOCH + Duration::from_secs(1_577_934_245);
+        let tmp = std::env::temp_dir().join(format!("puirkle_feat_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let many = tmp.join("many");
+        fs::create_dir_all(&many).unwrap();
+        for i in 0..6 {
+            let f = many.join(format!("f{i}.txt"));
+            fs::write(&f, format!("file {i}").repeat(1000)).unwrap();
+            fs::File::options().write(true).open(&f).unwrap().set_modified(old).unwrap();
+        }
+
+        let (shared, rx) = TransferShared::new(ctx.clone());
+        shared.set_parallel(3);
+        shared.set_preserve_times(true);
+        shared.set_exists(ExistsAction::Overwrite);
+        let pool = TransferPool::new(shared.clone());
+        pool.set_site(Some(site.clone()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let remote_many = join_remote(&home, "feat_many");
+        let job = |id, direction, local: PathBuf, remote: &str, is_dir| Job {
+            id,
+            direction,
+            local,
+            remote: remote.to_string(),
+            is_dir,
+            force_overwrite: false,
+            cancel: cancel.clone(),
+        };
+
+        // Parallel upload of a folder, keeping dates.
+        pool.run(job(1, Direction::Upload, many.clone(), &remote_many, true));
+        assert_eq!(wait_job(&rx, 1), (6, 0));
+        let rt = c.mtime(&join_remote(&remote_many, "f3.txt")).expect("remote mtime");
+        let diff = rt.duration_since(old).unwrap_or_else(|e| e.duration());
+        assert!(diff < Duration::from_secs(2), "upload date not kept: off by {diff:?}");
+
+        // Parallel download back, keeping dates.
+        let dl = tmp.join("dl");
+        pool.run(job(2, Direction::Download, dl.clone(), &remote_many, true));
+        assert_eq!(wait_job(&rx, 2), (6, 0));
+        let lt = fs::metadata(dl.join("f5.txt")).unwrap().modified().unwrap();
+        let diff = lt.duration_since(old).unwrap_or_else(|e| e.duration());
+        assert!(diff < Duration::from_secs(2), "download date not kept: off by {diff:?}");
+        assert_eq!(fs::read(dl.join("f2.txt")).unwrap(), fs::read(many.join("f2.txt")).unwrap());
+
+        // Permissions.
+        c.chmod(&join_remote(&remote_many, "f0.txt"), 0o600).expect("chmod");
+        if proto == Protocol::Sftp {
+            let (_, entries) = c.list(&remote_many).unwrap();
+            // (A server on Windows can't store Unix permissions, so only check they are reported.)
+            assert!(entries.iter().find(|e| e.name == "f0.txt").unwrap().perms.is_some());
+        }
+
+        // Search through the browse worker.
+        let (btx, brx) = spawn_browse(ctx.clone());
+        btx.send(BrowseCmd::Connect(site.clone())).unwrap();
+        btx.send(BrowseCmd::Search { root: home.clone(), pattern: "f?.TXT".into(), cancel: Arc::new(AtomicBool::new(false)) })
+            .unwrap();
+        let mut hits = Vec::new();
+        loop {
+            match brx.recv_timeout(Duration::from_secs(60)).unwrap() {
+                BrowseEvent::SearchHits(h) => hits.extend(h),
+                BrowseEvent::SearchDone { .. } => break,
+                BrowseEvent::Error(e) => panic!("{e}"),
+                _ => {}
+            }
+        }
+        assert!(hits.iter().filter(|(p, _)| p.contains("feat_many")).count() >= 6, "search found {hits:?}");
+
+        // Speed limit: 5 MB at 1 MB/s takes about 5 seconds.
+        crate::limit::download().set_rate(1024 * 1024);
+        let t = Instant::now();
+        pool.run(job(3, Direction::Download, tmp.join("big.bin"), &join_remote(&home, "pub/sub/big.bin"), false));
+        wait_job(&rx, 3);
+        let secs = t.elapsed().as_secs_f64();
+        crate::limit::download().set_rate(0);
+        assert!(secs > 3.8 && secs < 8.0, "limited download took {secs:.1}s");
+
+        c.remove_tree(&remote_many).expect("cleanup");
+        c.quit();
         let _ = fs::remove_dir_all(&tmp);
     }
 }

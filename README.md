@@ -37,31 +37,63 @@ Each is a single file and needs no installer.
   - Drop files from Explorer onto the window
   - Use the Upload / Download buttons or the right-click menu
   - Folders are copied with everything inside them
-- Transfers use their own connection, so you can keep browsing during big transfers.
+- **Several servers at once**: each server gets its own tab (`Ctrl+T` for a new tab, `Ctrl+W` to close one).
+- **Fast transfers**: several files are copied at the same time (2 by default, up to 10 per tab), even
+  inside one big folder. Transfers use their own connections, so you can keep browsing meanwhile.
+- **Speed limits** for downloads and uploads, under *File → Options*.
+- **File dates are kept**: copied files keep their original "modified" date. Uploads need SFTP or an
+  FTP server that supports `MFMT`.
+- **Queue survives restarts**: transfers that had not finished when you closed PuirkleFTP show up
+  under *Failed transfers*. Click **Retry all** and they reconnect to the right server.
+- **Compare folders** (*View* menu) colours files that are only on one side (yellow), have a
+  different size (red), or are newer (green).
+- **Synchronized browsing** (*View* menu): opening a folder on one side opens the same folder on the
+  other side.
+- **Search the server** (🔍 button): finds files by name in every folder below the current one. You can
+  use `*` and `?`. Results can be opened or downloaded.
+- **File permissions** (right-click → *File permissions…*): chmod with checkboxes or a number such as
+  `755`. It can also apply to everything inside folders.
+- **Proxy**: SOCKS5 or HTTP CONNECT, for every protocol (*File → Options*).
+- **Active or passive FTP**: set per site in the Site Manager. Passive is the default.
+- **Keep-alive**: idle connections are kept open, and are reopened quietly if the server closed them.
 - New folder, rename and delete on both sides. Files deleted on your computer go to the Recycle Bin.
 - **Keyboard**: `Enter` opens, `Backspace` goes up, `F5` refreshes, `F2` renames, `Del` deletes, `Ctrl+A` selects all.
 
-Saved sites live in `%APPDATA%\PuirkleFTP\sites.json`. Passwords are saved only if you tick
-*Remember password*, and then they are stored as plain text.
+Saved sites live in `%APPDATA%\PuirkleFTP\sites.json`, options in `settings.json`, and unfinished
+transfers in `queue.json`. Passwords are saved only if you tick *Remember password*, and then they
+are stored as plain text. A proxy password is stored the same way.
 
 ## The server
 
-1. Open **PuirkleFTP Server** and go to **Users**. Add a user with a password and the folder they may
-   see. They see that folder as `/` and cannot leave it. Choose what they can do: download, upload,
-   delete.
+1. Open **PuirkleFTP Server** and go to **Users**. Add a user with a password and one or more
+   **folders**. Each folder is shown to the user under a name such as `/` or `/photos`, with its own
+   permissions (download, upload, delete). Users can never leave their folders.
 2. Click **▶ Start server**. The dashboard shows the address to connect to, who is connected, what
    they are transferring, and a **Kick** button.
-3. Under **Settings** you can change:
-   - the port (default 21)
-   - whether only this PC or the whole network can connect
-   - encryption: plain FTP, FTP and FTPS, or FTPS only. A self-signed certificate is made automatically;
-     in PuirkleFTP, pick *FTPS (allow self-signed)*.
+3. **Groups** let several users share the same folders and speed limits. A user's own folder wins
+   if both use the same name.
+4. Under **Settings** you can change:
+   - the port (default 21), and whether only this PC or the whole network can connect
+   - encryption: plain FTP, FTP and FTPS, or FTPS only. A self-signed certificate is made
+     automatically; in PuirkleFTP, pick *FTPS (allow self-signed)*.
+   - **speed limits** for the whole server (users and groups can have their own too)
+   - **IP blocking**: addresses or ranges (such as `192.168.1.0/24`) to block, or to allow only.
+     After 5 wrong passwords within 10 minutes, an address is banned for 60 minutes; the numbers
+     can be changed. Banned addresses are listed on the dashboard with an **Unban** button.
    - passive ports, public IP, connection limit, welcome message, and start on launch
+   - **Windows service**: *Install and start* runs the server in the background from boot, even
+     when nobody is logged in. Windows asks for administrator rights. While the service runs, the
+     window shows and changes the service's sessions, log and settings. Before installing, put
+     `PuirkleFTP-Server.exe` somewhere it will stay, such as `C:\Program Files\PuirkleFTP`,
+     because the service runs that exact file.
 
 Windows may ask whether to let the server through the firewall the first time it starts.
 To let people connect from the internet, forward the port and the passive port range on your router.
 
-Server settings are kept in `%APPDATA%\PuirkleFTP\server.json`. User passwords are stored as salted hashes.
+Server settings are kept in `%ProgramData%\PuirkleFTP\server.json`, with `server.log` and
+`status.json` next to it. Settings from older versions in `%APPDATA%` are copied there once. User
+passwords are stored as salted hashes. When the service is installed, that folder is limited to
+administrators, SYSTEM and the user who installed it.
 
 The server can also run without a window:
 
@@ -72,6 +104,9 @@ PuirkleFTP-Server.exe --set-user alice s3cret D:\Shared
 ```powershell
 PuirkleFTP-Server.exe --headless
 ```
+
+Other options: `--install-service`, `--uninstall-service`, `--start-service`, `--stop-service`
+(these need an administrator prompt) and `--help`.
 
 ## Updates
 
@@ -134,6 +169,9 @@ cargo test -- --ignored
 ```
 
 `PUIRKLE_TEST_PROTO` can be `ftp`, `ftps-insecure` or `sftp`. Use `ftp` if you leave it unset.
+The ignored tests also check parallel transfers, kept dates, permissions, search and speed limits.
+Set `PUIRKLE_TEST_ACTIVE=1` to use active FTP, or `PUIRKLE_TEST_PROXY=socks5:host:port` (or
+`http:host:port`) to go through a proxy.
 
 ## Project layout
 
@@ -141,15 +179,23 @@ cargo test -- --ignored
 |------|--------------|
 | `src/main.rs` | Client window setup |
 | `src/app.rs` | Client UI: menus, connect bar, panes, trees, queue, dialogs, Site Manager |
-| `src/ftp.rs` | Client background workers (browsing and the transfer queue) |
-| `src/remote.rs` | One connection, whatever the protocol (FTP / FTPS) |
+| `src/ftp.rs` | Client background workers (browsing, search, and the parallel transfer pool) |
+| `src/remote.rs` | One connection, whatever the protocol (FTP / FTPS / SFTP) |
 | `src/sftp.rs` | SFTP over SSH (russh) |
 | `src/local.rs` | Local folders and drives |
 | `src/model.rs` | Shared types (Site, FileEntry, Protocol, ExistsAction) |
 | `src/sites.rs` | Saved sites and preferences |
+| `src/net.rs` | Proxy connections (SOCKS5 / HTTP CONNECT) |
+| `src/limit.rs` | Speed limits |
 | `src/update.rs` | Auto-update from GitHub releases (used by both programs) |
 | `src/theme.rs` | Colours and style (used by both programs) |
 | `src/server_main.rs` | Server entry point and command line |
 | `src/server/ftpd.rs` | The FTP / FTPS server engine |
 | `src/server/config.rs` | Server settings, users, certificate |
 | `src/server/ui.rs` | Server window |
+| `src/server/vfs.rs` | Users' folders (mounts) and permissions |
+| `src/server/ipfilter.rs` | IP allow / deny rules and auto-ban |
+| `src/server/limit.rs` | Server speed limits |
+| `src/server/runner.rs` | Headless / service loop: status file, log, live settings reload |
+| `src/server/service.rs` | Windows service install, start, stop |
+| `vendor/suppaftp` | suppaftp 6.3 with a fix for active-mode FTP on Windows |

@@ -9,12 +9,12 @@ use std::io::{self, Read, Write};
 use std::net::ToSocketAddrs;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use suppaftp::list::File as ListFile;
 use suppaftp::native_tls::TlsConnector;
 use suppaftp::types::FileType;
-use suppaftp::{FtpError, NativeTlsConnector, NativeTlsFtpStream};
+use suppaftp::{FtpError, NativeTlsConnector, NativeTlsFtpStream, Status};
 
 pub type Ftp = NativeTlsFtpStream;
 
@@ -69,6 +69,17 @@ pub struct ConnectInfo {
 
 pub fn connect(site: &Site) -> Result<(Remote, ConnectInfo), String> {
     let host = site.host.trim();
+    if let Some(proxy) = crate::net::proxy() {
+        let tcp = crate::net::via_proxy(&proxy, host, site.port, Duration::from_secs(20))
+            .map_err(|e| format!("Cannot connect to {host}:{} through the proxy: {e}", site.port))?;
+        let r = match site.protocol {
+            Protocol::Sftp => crate::sftp::connect_stream(site, tcp).map(|(c, m)| (Remote::Sftp(Box::new(c)), ConnectInfo { messages: m })),
+            _ => connect_ftp_stream(site, tcp, true),
+        };
+        return r.map_err(|e| match e {
+            ConnErr::Unreachable(e) | ConnErr::Other(e) => e,
+        });
+    }
     let addrs: Vec<std::net::SocketAddr> = (host, site.port)
         .to_socket_addrs()
         .map_err(|e| format!("Cannot find server \"{host}\": {e}"))?
@@ -106,16 +117,43 @@ impl From<String> for ConnErr {
 
 fn connect_ftp(site: &Site, addr: std::net::SocketAddr) -> Result<(Remote, ConnectInfo), ConnErr> {
     let host = site.host.trim();
-    let mut ftp = Ftp::connect_timeout(addr, Duration::from_secs(15))
+    let tcp = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(15))
         .map_err(|e| ConnErr::Unreachable(format!("Cannot connect to {host}:{}: {e}", site.port)))?;
-    if addr.is_ipv6() {
-        ftp.set_mode(suppaftp::Mode::ExtendedPassive);
-    }
+    connect_ftp_stream(site, tcp, false)
+}
+
+/// Finish an FTP connection over an already open control socket.
+fn connect_ftp_stream(site: &Site, tcp: std::net::TcpStream, proxied: bool) -> Result<(Remote, ConnectInfo), ConnErr> {
+    let host = site.host.trim().to_string();
+    let host = host.as_str();
+    let ipv6 = tcp.peer_addr().map(|a| a.is_ipv6()).unwrap_or(false) && !proxied;
+    let mut ftp = Ftp::connect_with_stream(tcp).map_err(|e| ConnErr::Other(format!("Cannot connect to {host}:{}: {e}", site.port)))?;
+    let mut messages = Vec::new();
     let _ = ftp.get_ref().set_read_timeout(Some(Duration::from_secs(60)));
     let _ = ftp.get_ref().set_write_timeout(Some(Duration::from_secs(60)));
-    // Servers behind NAT often announce a private IP for passive mode;
-    // use the control connection's address instead.
-    ftp.set_passive_nat_workaround(true);
+    if proxied {
+        // Data connections go through the proxy too, to the server's name and the port it gives us.
+        if site.active_mode {
+            messages.push("Active mode does not work through a proxy; using passive mode.".to_string());
+        }
+        let (h, proxy) = (host.to_string(), crate::net::proxy());
+        ftp = ftp.passive_stream_builder(move |addr| {
+            let p = proxy.as_ref().ok_or(FtpError::BadResponse)?;
+            crate::net::via_proxy(p, &h, addr.port(), Duration::from_secs(20)).map_err(FtpError::ConnectionError)
+        });
+    } else if site.active_mode && !ipv6 {
+        ftp = ftp.active_mode(Duration::from_secs(30));
+    } else {
+        if site.active_mode {
+            messages.push("Active mode needs IPv4; using passive mode.".to_string());
+        }
+        if ipv6 {
+            ftp.set_mode(suppaftp::Mode::ExtendedPassive);
+        }
+        // Servers behind NAT often announce a private IP for passive mode;
+        // use the control connection's address instead.
+        ftp.set_passive_nat_workaround(true);
+    }
 
     if site.protocol.is_tls() {
         let mut builder = TlsConnector::builder();
@@ -129,7 +167,6 @@ fn connect_ftp(site: &Site, addr: std::net::SocketAddr) -> Result<(Remote, Conne
             .map_err(|e| format!("Secure (TLS) connection failed: {e}"))?;
     }
 
-    let mut messages = Vec::new();
     if let Some(w) = ftp.get_welcome_msg() {
         messages.push(format!("Server says: {}", w.trim()));
     }
@@ -183,6 +220,7 @@ impl Remote {
                             is_link: f.is_symlink(),
                             size: f.size() as u64,
                             modified: Some(f.modified()),
+                            perms: ftp_perms(&f),
                         });
                     }
                 }
@@ -312,6 +350,48 @@ impl Remote {
         }
     }
 
+    /// When the file was last changed, if the server can tell.
+    pub fn mtime(&mut self, path: &str) -> Option<SystemTime> {
+        match self {
+            Remote::Ftp(f) => {
+                let t = f.mdtm(path).ok()?;
+                Some(SystemTime::from(t.and_utc()))
+            }
+            Remote::Sftp(s) => s.mtime(path),
+        }
+    }
+
+    /// Set a remote file's modified time (FTP: MFMT; not every server supports it).
+    pub fn set_mtime(&mut self, path: &str, t: SystemTime) -> RResult<()> {
+        match self {
+            Remote::Ftp(f) => {
+                let ts = chrono::DateTime::<chrono::Utc>::from(t).format("%Y%m%d%H%M%S");
+                f.custom_command(format!("MFMT {ts} {path}"), &[Status::File, Status::CommandOk])?;
+                Ok(())
+            }
+            Remote::Sftp(s) => s.set_mtime(path, t),
+        }
+    }
+
+    /// Change Unix permissions (e.g. 0o644).
+    pub fn chmod(&mut self, path: &str, mode: u32) -> RResult<()> {
+        match self {
+            Remote::Ftp(f) => {
+                f.site(format!("CHMOD {mode:o} {path}"))?;
+                Ok(())
+            }
+            Remote::Sftp(s) => s.chmod(path, mode),
+        }
+    }
+
+    /// Keep an idle connection alive (and find out if it died).
+    pub fn noop(&mut self) -> RResult<()> {
+        match self {
+            Remote::Ftp(f) => Ok(f.noop()?),
+            Remote::Sftp(s) => s.noop(),
+        }
+    }
+
     pub fn quit(self) {
         match self {
             Remote::Ftp(mut f) => {
@@ -356,13 +436,23 @@ pub fn file_name_of(path: &str) -> String {
         .to_string()
 }
 
+fn ftp_perms(f: &ListFile) -> Option<u32> {
+    use suppaftp::list::PosixPexQuery as Q;
+    let mut m = 0;
+    for (who, shift) in [(Q::Owner, 6), (Q::Group, 3), (Q::Others, 0)] {
+        m |= (u32::from(f.can_read(who)) << 2 | u32::from(f.can_write(who)) << 1 | u32::from(f.can_execute(who))) << shift;
+    }
+    // DOS-style listings carry no permissions at all.
+    (m != 0).then_some(m)
+}
+
 pub fn copy_with_progress(
     reader: &mut dyn Read,
     writer: &mut dyn Write,
     cancel: &AtomicBool,
     on_bytes: &mut dyn FnMut(u64),
 ) -> io::Result<bool> {
-    let mut buf = vec![0u8; 128 * 1024];
+    let mut buf = vec![0u8; crate::limit::chunk(128 * 1024)];
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Ok(false);
