@@ -190,38 +190,60 @@ pub fn uses_nginx(cfg: &ServerConfig) -> bool {
     cfg.acme_check == AcmeCheck::Folder || cfg.acme_http_port != 80
 }
 
-/// The file nginx includes; this program keeps it up to date with the settings.
-pub fn nginx_include_path() -> PathBuf {
-    config_dir().join("nginx-letsencrypt.conf")
+/// The files nginx includes; this program keeps them up to date with the settings.
+/// `site` = false: only a `location`, for inside an existing `server { }` block for the domain.
+/// `site` = true: a whole `server { }` block for the domain, for inside `http { }`.
+pub fn nginx_include_path(site: bool) -> PathBuf {
+    config_dir().join(if site { "nginx-letsencrypt-site.conf" } else { "nginx-letsencrypt.conf" })
 }
 
-/// The one line to paste into nginx's `server` block.
-pub fn nginx_include_line() -> String {
-    format!("include \"{}\";", nginx_include_path().display().to_string().replace('\\', "/"))
+/// The one line to paste into nginx.conf.
+pub fn nginx_include_line(site: bool) -> String {
+    format!("include \"{}\";", nginx_include_path(site).display().to_string().replace('\\', "/"))
 }
 
-/// What the include file holds for these settings.
-pub fn nginx_conf(cfg: &ServerConfig) -> String {
-    let body = match cfg.acme_check {
+fn nginx_location(cfg: &ServerConfig) -> String {
+    match cfg.acme_check {
         AcmeCheck::Folder => nginx_folder_snippet(&cfg.acme_webroot),
         AcmeCheck::Port => nginx_proxy_snippet(if cfg.acme_http_port == 0 { 80 } else { cfg.acme_http_port }),
-    };
+    }
+}
+
+/// What an include file holds for these settings.
+pub fn nginx_conf(cfg: &ServerConfig, site: bool) -> String {
+    let head = "# Written by PuirkleFTP Server for the Let's Encrypt check. Changes here are overwritten;\n\
+                # change the settings in PuirkleFTP Server instead, then reload nginx.\n";
+    if !site {
+        return format!("# Include this INSIDE the server {{ }} block for the domain (port 80).\n{head}{}\n", nginx_location(cfg));
+    }
+    // The allowed domain names (which include the Let's Encrypt one), or just that one.
+    let names = cfg.host_list();
+    let domain = if names.is_empty() { clean_domain(&cfg.acme_domain) } else { names.join(" ") };
+    if domain.is_empty() {
+        return format!("# Include this inside http {{ }}.\n{head}# No domain is set in PuirkleFTP Server yet.\n");
+    }
+    let location: String = nginx_location(cfg).lines().map(|l| format!("    {l}\n")).collect();
     format!(
-        "# Written by PuirkleFTP Server for the Let's Encrypt check. Changes here are overwritten;\n\
-         # change the settings in PuirkleFTP Server instead, then reload nginx.\n{body}\n"
+        "# Include this inside http {{ }}, NOT inside a server block.\n{head}\
+         server {{\n    listen 80;\n    server_name {domain};\n\n{location}\n    location / {{\n        return 404;\n    }}\n}}\n"
     )
 }
 
-/// Write the include file when it is missing or out of date. Returns true when it changed
+/// Write the include files when missing or out of date. Returns true when one changed
 /// (nginx must then be reloaded).
 pub fn write_nginx_include(cfg: &ServerConfig) -> Result<bool, String> {
-    let path = nginx_include_path();
-    let text = nginx_conf(cfg);
-    if std::fs::read_to_string(&path).is_ok_and(|t| t == text) {
-        return Ok(false);
-    }
     std::fs::create_dir_all(config_dir()).map_err(|e| e.to_string())?;
-    write_atomic(&path, &text).map(|_| true).map_err(|e| format!("Cannot write {}: {e}", path.display()))
+    let mut changed = false;
+    for site in [false, true] {
+        let path = nginx_include_path(site);
+        let text = nginx_conf(cfg, site);
+        if std::fs::read_to_string(&path).is_ok_and(|t| t == text) {
+            continue;
+        }
+        write_atomic(&path, &text).map_err(|e| format!("Cannot write {}: {e}", path.display()))?;
+        changed = true;
+    }
+    Ok(changed)
 }
 
 /// Which program is listening on a TCP port, e.g. "nginx.exe".
@@ -468,7 +490,10 @@ async fn obtain_async(cfg: &ServerConfig, progress: &dyn Fn(String)) -> Result<S
 
     if uses_nginx(cfg) {
         if write_nginx_include(cfg)? {
-            progress(format!("{} was updated; reload nginx if the check fails.", nginx_include_path().display()));
+            progress(format!(
+                "{} was updated; reload nginx if the check fails.",
+                config_dir().join("nginx-letsencrypt*.conf").display()
+            ));
         }
     }
     let ids = [Identifier::Dns(domain.clone())];
@@ -657,16 +682,31 @@ mod tests {
         let mut cfg = ServerConfig { acme_http_port: 8089, ..Default::default() };
         assert!(uses_nginx(&cfg));
         assert!(!uses_nginx(&ServerConfig::default()));
-        let _ = std::fs::remove_file(nginx_include_path());
+        let _ = std::fs::remove_file(nginx_include_path(false));
+        let _ = std::fs::remove_file(nginx_include_path(true));
         assert!(write_nginx_include(&cfg).unwrap());
-        assert!(!write_nginx_include(&cfg).unwrap(), "unchanged file is not rewritten");
-        let text = std::fs::read_to_string(nginx_include_path()).unwrap();
-        assert!(text.contains("proxy_pass http://127.0.0.1:8089;"), "{text}");
+        assert!(!write_nginx_include(&cfg).unwrap(), "unchanged files are not rewritten");
+        let text = std::fs::read_to_string(nginx_include_path(false)).unwrap();
+        assert!(text.contains("proxy_pass http://127.0.0.1:8089;") && !text.contains("server {\n"), "{text}");
+        let site = std::fs::read_to_string(nginx_include_path(true)).unwrap();
+        assert!(!site.contains("server {\n"), "no server block without a domain: {site}");
+        cfg.acme_domain = "FTP.Example.com".into();
+        assert!(write_nginx_include(&cfg).unwrap());
+        let site = std::fs::read_to_string(nginx_include_path(true)).unwrap();
+        assert!(site.contains("server_name ftp.example.com;") && site.contains("        proxy_pass http://127.0.0.1:8089;"), "{site}");
+        cfg.allowed_hosts = "files.example.com; *.dl.example.com".into();
+        assert!(write_nginx_include(&cfg).unwrap());
+        let site = std::fs::read_to_string(nginx_include_path(true)).unwrap();
+        assert!(site.contains("server_name ftp.example.com files.example.com *.dl.example.com;"), "{site}");
+        cfg.allowed_hosts.clear();
         cfg.acme_check = AcmeCheck::Folder;
         cfg.acme_webroot = "D:\\web site".into();
         assert!(write_nginx_include(&cfg).unwrap());
-        assert!(std::fs::read_to_string(nginx_include_path()).unwrap().contains("root \"D:/web site\";"));
-        let line = nginx_include_line();
-        assert!(line.starts_with("include \"") && line.ends_with("nginx-letsencrypt.conf\";") && !line.contains('\\'), "{line}");
+        assert!(std::fs::read_to_string(nginx_include_path(false)).unwrap().contains("root \"D:/web site\";"));
+        assert!(std::fs::read_to_string(nginx_include_path(true)).unwrap().contains("root \"D:/web site\";"));
+        for (site, file) in [(false, "nginx-letsencrypt.conf\";"), (true, "nginx-letsencrypt-site.conf\";")] {
+            let line = nginx_include_line(site);
+            assert!(line.starts_with("include \"") && line.ends_with(file) && !line.contains('\\'), "{line}");
+        }
     }
 }

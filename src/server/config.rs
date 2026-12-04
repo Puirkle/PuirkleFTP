@@ -281,6 +281,12 @@ pub struct ServerConfig {
     /// The address people use to reach the web page from outside, for share links,
     /// e.g. "https://ftp.example.com:8080". Empty = worked out automatically.
     pub public_url: String,
+    /// Domain names people may use to connect, e.g. "ftp.example.com; *.files.example.com".
+    /// Empty = any. The Let's Encrypt domain is always allowed.
+    pub allowed_hosts: String,
+    /// With a list: also refuse connections that give no name (an IP address, plain FTP
+    /// without HOST, SFTP), which cannot be checked.
+    pub refuse_unnamed: bool,
 }
 
 /// Where to send notifications, and for what.
@@ -342,6 +348,19 @@ pub fn glob_match(pattern: &str, name: &str) -> bool {
 }
 
 /// Split "*.exe; *.bat, *.cmd" into patterns.
+/// A host name as a client sent it, without port, trailing dot or capitals.
+pub fn clean_host(h: &str) -> String {
+    let h = h.trim();
+    let h = if let Some(rest) = h.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else if h.matches(':').count() == 1 {
+        h.split(':').next().unwrap_or("")
+    } else {
+        h
+    };
+    h.trim_end_matches('.').to_ascii_lowercase()
+}
+
 pub fn patterns(list: &str) -> Vec<String> {
     list.split([';', ',', ' ', '\n']).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()
 }
@@ -375,6 +394,44 @@ impl ServerConfig {
         tmp.set_password(password);
         self.window_salt = tmp.salt;
         self.window_hash = tmp.hash;
+    }
+
+    /// The allowed domain names (lower case), including the Let's Encrypt domain.
+    /// (Tested in tests::allowed_domain_names.)
+    /// Empty = no limit.
+    pub fn host_list(&self) -> Vec<String> {
+        let mut list: Vec<String> = patterns(&self.allowed_hosts)
+            .into_iter()
+            .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect();
+        if !list.is_empty() {
+            let le = self.acme_domain.trim().trim_end_matches('.').to_ascii_lowercase();
+            if !le.is_empty() && !list.contains(&le) {
+                list.insert(0, le);
+            }
+        }
+        list
+    }
+
+    /// May a client that connected using `name` (SNI, HTTP Host or FTP HOST) come in?
+    /// `None`, or an IP address, means the client gave no name.
+    pub fn host_allowed(&self, name: Option<&str>) -> bool {
+        let list = self.host_list();
+        if list.is_empty() {
+            return true;
+        }
+        let name = name.map(clean_host).filter(|n| !n.is_empty() && n.parse::<std::net::IpAddr>().is_err());
+        match name {
+            None => !self.refuse_unnamed,
+            Some(n) => list.iter().any(|p| {
+                if let Some(rest) = p.strip_prefix("*.") {
+                    n.len() > rest.len() + 1 && n.ends_with(rest) && n.as_bytes()[n.len() - rest.len() - 1] == b'.'
+                } else {
+                    *p == n
+                }
+            }),
+        }
     }
 
     pub fn has_web_admin(&self) -> bool {
@@ -446,6 +503,8 @@ impl Default for ServerConfig {
             web_admin_hash: String::new(),
             web_admin_totp: String::new(),
             public_url: String::new(),
+            allowed_hosts: String::new(),
+            refuse_unnamed: false,
         }
     }
 }
@@ -751,6 +810,27 @@ mod tests {
         assert_eq!((m[0].virtual_path.as_str(), m[0].real_path.as_str()), ("/shared", "U1"));
         assert_eq!((m[1].virtual_path.as_str(), m[1].real_path.as_str()), ("/", "G0"));
         assert_eq!(cfg.user_limits(&u), (10 * 1024, 50 * 1024));
+    }
+
+    #[test]
+    fn allowed_domain_names() {
+        let mut c = ServerConfig::default();
+        assert!(c.host_allowed(Some("anything.com")) && c.host_allowed(None), "no list = anyone");
+        c.allowed_hosts = "ftp.resincore.tech; *.files.resincore.tech".into();
+        c.acme_domain = "le.resincore.tech".into();
+        assert!(c.host_allowed(Some("ftp.resincore.tech")));
+        assert!(c.host_allowed(Some("FTP.ResinCore.tech.:8080")));
+        assert!(c.host_allowed(Some("le.resincore.tech")), "Let's Encrypt domain is allowed");
+        assert!(c.host_allowed(Some("a.files.resincore.tech")));
+        assert!(!c.host_allowed(Some("files.resincore.tech")), "wildcard needs a sub-name");
+        assert!(!c.host_allowed(Some("resincore.tech")));
+        assert!(!c.host_allowed(Some("evilftp.resincore.tech")));
+        assert!(!c.host_allowed(Some("xfiles.resincore.tech")));
+        assert!(c.host_allowed(None) && c.host_allowed(Some("203.0.113.5:21")) && c.host_allowed(Some("[::1]:8080")));
+        c.refuse_unnamed = true;
+        assert!(!c.host_allowed(None) && !c.host_allowed(Some("203.0.113.5")) && !c.host_allowed(Some("")));
+        assert!(c.host_allowed(Some("ftp.resincore.tech")));
+        assert_eq!(c.host_list()[0], "le.resincore.tech");
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! their group, arranged under "/".
 
 use super::alerts::{self, Kind as AlertKind};
-use super::config::{ServerConfig, TlsMode, User};
+use super::config::{self, ServerConfig, TlsMode, User};
 use super::history::{self, Action};
 use super::ipfilter::{self, Bans};
 use super::limit::{self, Bucket, SharedBucket};
@@ -667,6 +667,8 @@ struct Session {
     peer: SocketAddr,
     local: SocketAddr,
     pending_user: Option<String>,
+    /// The domain name the client said it connected to (FTP HOST command).
+    host_name: Option<String>,
     user: Option<User>,
     /// The logged-in user's folders, refreshed before every command.
     vfs: Vfs,
@@ -708,6 +710,7 @@ fn run_session(id: u64, tcp: TcpStream, peer: SocketAddr, shared: Arc<Shared>) {
         peer,
         local,
         pending_user: None,
+        host_name: None,
         user: None,
         vfs: Vfs::default(),
         failed_logins: 0,
@@ -908,10 +911,46 @@ impl Session {
                 }
                 return Ok(false);
             }
+            "HOST" => {
+                // RFC 7151: the domain name the client wants, sent before logging in.
+                if self.user.is_some() || self.pending_user.is_some() {
+                    self.reply(503, "HOST must come before USER.")?;
+                    return Ok(false);
+                }
+                let name = config::clean_host(arg);
+                if name.is_empty() {
+                    self.reply(501, "Which host?")?;
+                } else if !self.config().host_allowed(Some(&name)) {
+                    self.log(LogKind::Err, format!("Refused: connected as {name}, which is not an allowed domain"));
+                    self.reply(504, "This server does not answer to that name.")?;
+                } else {
+                    self.host_name = Some(name);
+                    self.reply(220, "Host accepted.")?;
+                }
+                return Ok(false);
+            }
             "USER" => {
                 if self.config().tls == TlsMode::Require && !matches!(self.ctrl, Stream::Tls(_)) {
                     self.reply(530, "This server requires FTPS (FTP over TLS). Choose FTPS in your FTP program.")?;
                     return Ok(false);
+                }
+                // The name the client used: FTP HOST, else the TLS server name (SNI).
+                let name = self.host_name.clone().or_else(|| match &self.ctrl {
+                    Stream::Tls(s) => s.conn.server_name().map(str::to_string),
+                    _ => None,
+                });
+                if !self.config().host_allowed(name.as_deref()) {
+                    let shown = name.clone().unwrap_or_else(|| "an IP address or without a name".into());
+                    self.log(LogKind::Err, format!("Refused: connected as {shown}, which is not an allowed domain"));
+                    self.reply(
+                        530,
+                        if name.is_some() {
+                            "This server does not answer to that name."
+                        } else {
+                            "Connect using the server's domain name, with FTPS."
+                        },
+                    )?;
+                    return Ok(true);
                 }
                 self.user = None;
                 self.pending_user = Some(arg.trim().to_string());
@@ -962,6 +1001,7 @@ impl Session {
                     " MFMT".into(),
                     " REST STREAM".into(),
                     " EPSV".into(),
+                    " HOST".into(),
                 ];
                 if self.shared.tls.is_some() {
                     f.push(" AUTH TLS".into());

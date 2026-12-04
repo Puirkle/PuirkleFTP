@@ -136,15 +136,36 @@ are encrypted the first time this version starts.
        `C:\nginx\html`). The program writes the check file into `.well-known\acme-challenge` there
        and removes it afterwards.
 
-     For nginx, paste the one line the window shows (with a Copy button) into nginx's `server`
-     block for the domain, once, and reload nginx:
+     For nginx, paste **one** of the two lines the window shows (each has a Copy button) into
+     `nginx.conf`, once, and reload nginx:
 
-     ```nginx
-     include "C:/ProgramData/PuirkleFTP/nginx-letsencrypt.conf";
-     ```
+     - nginx has **no** `server` block for the FTP domain yet (the usual case when nginx runs
+       other sites): put this inside `http { }`, next to the other `server` blocks. The file holds
+       a complete `server` block for port 80 that answers only the FTP domain names.
 
-     PuirkleFTP Server writes that file and keeps it matching the settings (the port to pass the
-     check to, or the folder to serve it from). After changing those settings, save and reload nginx.
+       ```nginx
+       include "C:/ProgramData/PuirkleFTP/nginx-letsencrypt-site.conf";
+       ```
+
+     - nginx **already** has a `server` block for the domain on port 80: put this inside it.
+       Putting it anywhere else gives *"location" directive is not allowed here*.
+
+       ```nginx
+       include "C:/ProgramData/PuirkleFTP/nginx-letsencrypt.conf";
+       ```
+
+     PuirkleFTP Server writes both files and keeps them matching the settings (domain names, the
+     port to pass the check to, or the folder to serve it from). After changing those settings,
+     save and reload nginx.
+   - **Allowed domain names**: only people who connect using one of these names get in, for
+     example `ftp.resincore.tech` but not `resincore.tech`, even though both point to the same
+     PC. `*.files.example.com` allows every name under `files.example.com`. The Let's Encrypt
+     domain is always allowed. The name is checked where the client sends it: FTPS (the TLS
+     server name), the web page (the address in the browser) and FTP programs that send the
+     `HOST` command; a wrong name is refused and logged. Plain FTP from most programs, a
+     connection by IP address, and SFTP don't send a name; they get in unless you also tick
+     *refuse connections that give no name*, which also turns SFTP off. The nginx site file
+     answers only these names, so nginx keeps serving your other sites as before.
    - **speed limits** for the whole server (users and groups can have their own too)
    - **IP blocking**: addresses or ranges (such as `192.168.1.0/24`) to block, or to allow only.
      After 5 wrong passwords within 10 minutes, an address is banned for 60 minutes; the numbers
@@ -230,7 +251,20 @@ Requires the Rust toolchain (https://rustup.rs). No other tools are needed: TLS 
 cargo build --release
 ```
 
-Both programs end up in `target\release\`. To build the installer as well, install
+Both programs end up in `target\release\`.
+
+While working on the code, use the `fast` profile: it skips link-time optimisation and only
+rebuilds what changed (a few seconds after a small change, instead of a couple of minutes).
+The programs work the same, a little larger and slightly slower than a release build.
+
+```powershell
+cargo build --profile fast
+```
+
+They end up in `target\fast\`. Builds link with `rust-lld` (set in `.cargo\config.toml`), which
+comes with Rust and is much quicker than Microsoft's linker.
+
+To build the installer as well, install
 [Inno Setup 6.3+](https://jrsoftware.org/isinfo.php) and run:
 
 ```powershell

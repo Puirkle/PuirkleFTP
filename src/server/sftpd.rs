@@ -125,6 +125,12 @@ fn accept(rt: &tokio::runtime::Runtime, shared: &Arc<Shared>, config: &Arc<russh
     if shared.admit(ip, "SFTP").is_err() {
         return; // just close; SSH has no text greeting to explain
     }
+    // SSH never says which domain name the client used, so with "refuse connections without
+    // a name" on, SFTP cannot be checked and is refused.
+    if !shared.config().host_allowed(None) {
+        shared.logs(0, &ip.to_string(), LogKind::Err, "SFTP refused: only allowed domain names may connect, and SFTP cannot tell which one was used");
+        return;
+    }
     let Ok(kick) = stream.try_clone() else { return };
     let _ = stream.set_nodelay(true);
     let id = shared.register(ip, kick, true);

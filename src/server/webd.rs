@@ -328,6 +328,12 @@ impl Web {
 
     fn handle(&self, c: &mut Conn, req: Request, kick: TcpStream) -> io::Result<()> {
         let path = req.path.clone();
+        let host = req.header("host");
+        if !self.shared.config().host_allowed(Some(host)) {
+            self.shared.logs(0, &req.ip.to_string(), LogKind::Err, format!("Web page refused: opened as {host}, which is not an allowed domain"));
+            let r = Reply::html(421, "<h1>This server does not answer to that name.</h1>".into());
+            return send(c, r);
+        }
         let reply = match (req.method.as_str(), path.as_str()) {
             ("GET", "/") | ("GET", "/index.html") => Reply::text(200, "text/html; charset=utf-8", INDEX_HTML),
             ("GET", "/app.js") => Reply::text(200, "text/javascript; charset=utf-8", APP_JS),
@@ -738,7 +744,7 @@ mod tests {
         };
         cfg.set_web_admin_password("admin-pw");
         let (tx, _rx) = std::sync::mpsc::channel();
-        let server = super::super::ftpd::start(cfg, tx, || {}).unwrap();
+        let server = super::super::ftpd::start(cfg.clone(), tx, || {}).unwrap();
         let base = format!("http://127.0.0.1:{web_port}");
         let agent = ureq::AgentBuilder::new().redirects(0).build();
         let post = |path: &str, body: Value, cookie: &str| {
@@ -792,6 +798,45 @@ mod tests {
         let mut ftp = suppaftp::FtpStream::connect(("127.0.0.1", ftp_port)).unwrap();
         ftp.login("web1", &format!("pw{}", super::super::totp::current_code(&secret).unwrap())).unwrap();
         let _ = ftp.quit();
+
+        // Allowed domain names: ftp.resincore.tech gets in, resincore.tech and bare IPs do not.
+        let mut c2 = cfg.clone();
+        c2.allowed_hosts = "ftp.resincore.tech".into();
+        c2.refuse_unnamed = true;
+        server.update_config(c2);
+        let http_as = |host: &str| {
+            let mut s = std::net::TcpStream::connect(("127.0.0.1", web_port)).unwrap();
+            write!(s, "GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").unwrap();
+            let mut r = String::new();
+            let _ = s.read_to_string(&mut r);
+            r.split_whitespace().nth(1).unwrap_or("").to_string()
+        };
+        assert_eq!(http_as(&format!("ftp.resincore.tech:{web_port}")), "200");
+        assert_eq!(http_as("resincore.tech"), "421");
+        assert_eq!(http_as(&format!("127.0.0.1:{web_port}")), "421");
+        let ftp_as = |host: Option<&str>| {
+            let mut s = std::net::TcpStream::connect(("127.0.0.1", ftp_port)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut r = std::io::BufReader::new(s.try_clone().unwrap());
+            let mut line = String::new();
+            let mut read = |r: &mut std::io::BufReader<std::net::TcpStream>| {
+                line.clear();
+                r.read_line(&mut line).unwrap();
+                line[..3].to_string()
+            };
+            read(&mut r);
+            let mut codes = Vec::new();
+            if let Some(h) = host {
+                write!(s, "HOST {h}\r\n").unwrap();
+                codes.push(read(&mut r));
+            }
+            write!(s, "USER web1\r\n").unwrap();
+            codes.push(read(&mut r));
+            codes
+        };
+        assert_eq!(ftp_as(Some("ftp.resincore.tech")), ["220", "331"]);
+        assert_eq!(ftp_as(Some("resincore.tech")), ["504", "530"]);
+        assert_eq!(ftp_as(None), ["530"]);
 
         server.stop();
         let _ = fs::remove_dir_all(&dir);

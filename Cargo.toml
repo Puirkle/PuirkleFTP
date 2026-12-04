@@ -1,6 +1,6 @@
 [package]
 name = "puirkle-ftp"
-version = "0.8.2"
+version = "0.8.3"
 edition = "2021"
 description = "PuirkleFTP - a simple, friendly FTP / FTPS / SFTP client and FTP server"
 
@@ -58,6 +58,15 @@ suppaftp = { path = "vendor/suppaftp" }
 opt-level = 3
 lto = "thin"
 strip = true
+
+# Quick builds while working: `cargo build --profile fast`. No link-time optimisation and
+# only the changed code is rebuilt; the programs are a little larger and slightly slower.
+[profile.fast]
+inherits = "release"
+lto = false
+incremental = true
+codegen-units = 256
+strip = false
 
 [dev-dependencies]
 pollster = "0.3"

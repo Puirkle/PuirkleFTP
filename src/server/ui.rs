@@ -1630,13 +1630,19 @@ impl ServerApp {
                     );
                 }
                 if acme::uses_nginx(d) {
+                    ui.label(RichText::new(tr("With nginx, paste ONE of these lines once into nginx.conf, then reload nginx:")).small());
                     Self::snippet_box(
                         ui,
-                        tr("With nginx, paste this line once into its server block for the domain (port 80), then reload nginx:"),
-                        &acme::nginx_include_line(),
+                        tr("If nginx has no server block for this domain yet: inside http { }, next to the other server blocks"),
+                        &acme::nginx_include_line(true),
+                    );
+                    Self::snippet_box(
+                        ui,
+                        tr("If nginx already has a server block for this domain on port 80: inside that server { } block"),
+                        &acme::nginx_include_line(false),
                     );
                     ui.label(
-                        RichText::new(tr("PuirkleFTP Server keeps that file up to date. After changing the port or folder here, save and reload nginx."))
+                        RichText::new(tr("PuirkleFTP Server keeps these files up to date. After changing the domain, port or folder here, save and reload nginx."))
                             .small()
                             .color(muted()),
                     );
@@ -1772,6 +1778,28 @@ impl ServerApp {
             });
             ui.end_row();
 
+            ui.label(tr("Allowed domain names"));
+            ui.vertical(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut d.allowed_hosts)
+                        .hint_text(tr("empty = any, e.g. ftp.example.com; *.files.example.com"))
+                        .desired_width(360.0),
+                );
+                ui.label(
+                    RichText::new(tr("Only people who connect with one of these names get in, e.g. ftp.example.com but not example.com. Checked for FTPS, the web page, and FTP programs that send the HOST command. The Let's Encrypt domain is always allowed, and the nginx site file answers only these names."))
+                        .small()
+                        .color(muted()),
+                );
+                ui.add_enabled(
+                    !d.allowed_hosts.trim().is_empty(),
+                    egui::Checkbox::new(
+                        &mut d.refuse_unnamed,
+                        tr("Also refuse connections that give no name (by IP address, plain FTP, SFTP), since they cannot be checked"),
+                    ),
+                );
+            });
+            ui.end_row();
+
             ui.label(tr("Upload rules"));
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
@@ -1889,7 +1917,7 @@ impl ServerApp {
             return;
         }
         match acme::write_nginx_include(&self.config) {
-            Ok(true) => self.info(LogKind::Info, trf("{} updated; reload nginx", &[&acme::nginx_include_path().display()])),
+            Ok(true) => self.info(LogKind::Info, trf("{} updated; reload nginx", &[&config::config_dir().join("nginx-letsencrypt*.conf").display()])),
             Ok(false) => {}
             Err(e) => self.info(LogKind::Err, e),
         }

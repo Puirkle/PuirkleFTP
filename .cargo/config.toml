@@ -1,0 +1,4 @@
+# Link with Rust's own linker (rust-lld, shipped with every Rust toolchain) instead of
+# Microsoft's link.exe: much faster, especially for small changes with `--profile fast`.
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"
