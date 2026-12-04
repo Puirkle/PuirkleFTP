@@ -1612,11 +1612,11 @@ impl ServerApp {
                         );
                     }
                 }
-                ui.radio_value(&mut d.acme_check, AcmeCheck::Folder, tr("Another web server (nginx, IIS…) serves it from its folder"));
+                ui.radio_value(&mut d.acme_check, AcmeCheck::Folder, tr("nginx (or another web server) serves it from a folder: just paste the line below"));
                 if d.acme_check == AcmeCheck::Folder {
                     ui.horizontal(|ui| {
                         ui.add_space(24.0);
-                        ui.add(egui::TextEdit::singleline(&mut d.acme_webroot).hint_text(tr("e.g. C:\\nginx\\html")).desired_width(220.0));
+                        ui.add(egui::TextEdit::singleline(&mut d.acme_webroot).hint_text(tr("Empty = PuirkleFTP's own folder (recommended)")).desired_width(220.0));
                         if ui.button(tr("Browse…")).clicked() {
                             if let Some(f) = rfd::FileDialog::new().pick_folder() {
                                 d.acme_webroot = f.display().to_string();
@@ -1624,7 +1624,7 @@ impl ServerApp {
                         }
                     });
                     ui.label(
-                        RichText::new(tr("This program writes the check into .well-known\\acme-challenge in that folder."))
+                        RichText::new(tr("Leave the folder empty: the include line already points nginx at PuirkleFTP's own folder, so nothing else needs setting. Choose a folder only if your web server must serve its own."))
                             .small()
                             .color(muted()),
                     );

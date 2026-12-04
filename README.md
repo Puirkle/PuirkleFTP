@@ -132,9 +132,10 @@ are encrypted the first time this version starts.
      and you choose how the check reaches PuirkleFTP Server:
      - **This program answers it on another port** (for example 8089), and nginx passes the check
        on. Without nginx, forward the router's outside port 80 to that port instead.
-     - **Another web server serves it from its folder**: pick nginx's web folder (such as
-       `C:\nginx\html`). The program writes the check file into `.well-known\acme-challenge` there
-       and removes it afterwards.
+     - **nginx serves it from a folder**: leave the folder empty. The program writes the check
+       file into its own folder (`%ProgramData%\PuirkleFTP\letsencrypt-www`), and the include line
+       already points nginx there, so pasting that line is the only nginx setup. Pick a folder only
+       if your web server must serve its own; the file is removed afterwards either way.
 
      For nginx, paste **one** of the two lines the window shows (each has a Copy button) into
      `nginx.conf`, once, and reload nginx:

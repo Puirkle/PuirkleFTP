@@ -1,4 +1,4 @@
-﻿//! Thai texts for the interface: (English text as written in the code, Thai).
+//! Thai texts for the interface: (English text as written in the code, Thai).
 //! A text missing here is shown in English.
 
 pub const TH: &[(&str, &str)] = &[
@@ -457,14 +457,14 @@ pub const TH: &[(&str, &str)] = &[
     ("This link has been used as many times as allowed.", "ลิงก์นี้ถูกใช้ครบจำนวนแล้ว"),
     ("The file is no longer there.", "ไฟล์ไม่อยู่แล้ว"),
     ("80 = straight from the internet", "80 = รับตรงจากอินเทอร์เน็ต"),
-    ("Another web server (nginx, IIS…) serves it from its folder", "เว็บเซิร์ฟเวอร์อื่น (nginx, IIS…) ตอบจากโฟลเดอร์ของมัน"),
+    ("nginx (or another web server) serves it from a folder: just paste the line below", "nginx (หรือเว็บเซิร์ฟเวอร์อื่น) ตอบจากโฟลเดอร์: แค่วางบรรทัดด้านล่าง"),
     ("How Let's Encrypt's check on port 80 reaches this program:", "การตรวจของ Let's Encrypt บนพอร์ต 80 มาถึงโปรแกรมนี้อย่างไร:"),
     ("This program answers it itself, on port", "โปรแกรมนี้ตอบเอง ที่พอร์ต"),
     ("Without nginx: forward the router's outside port 80 to this PC's port above.", "ถ้าไม่มี nginx: ตั้งเราเตอร์ให้ส่งพอร์ต 80 จากภายนอกมาที่พอร์ตด้านบนของเครื่องนี้"),
-    ("e.g. C:\\nginx\\html", "เช่น C:\\nginx\\html"),
+    ("Empty = PuirkleFTP's own folder (recommended)", "เว้นว่าง = โฟลเดอร์ของ PuirkleFTP เอง (แนะนำ)"),
     ("nginx (or the router) must pass port 80 on to this port", "nginx (หรือเราเตอร์) ต้องส่งพอร์ต 80 ต่อมาที่พอร์ตนี้"),
     ("📋 Copy", "📋 คัดลอก"),
-    ("This program writes the check into .well-known\\acme-challenge in that folder.", "โปรแกรมนี้จะเขียนไฟล์ตรวจลงใน .well-known\\acme-challenge ในโฟลเดอร์นั้น"),
+    ("Leave the folder empty: the include line already points nginx at PuirkleFTP's own folder, so nothing else needs setting. Choose a folder only if your web server must serve its own.", "เว้นโฟลเดอร์ว่างไว้: บรรทัด include ชี้ nginx ไปที่โฟลเดอร์ของ PuirkleFTP อยู่แล้ว จึงไม่ต้องตั้งค่าอื่น เลือกโฟลเดอร์เฉพาะเมื่อเว็บเซิร์ฟเวอร์ต้องใช้โฟลเดอร์ของตัวเอง"),
     ("{} updated; reload nginx", "อัปเดต {} แล้ว ให้ reload nginx"),
     ("Allowed domain names", "ชื่อโดเมนที่อนุญาต"),
     ("Also refuse connections that give no name (by IP address, plain FTP, SFTP), since they cannot be checked", "ปฏิเสธการเชื่อมต่อที่ไม่บอกชื่อด้วย (ผ่าน IP, FTP ธรรมดา, SFTP) เพราะตรวจไม่ได้"),

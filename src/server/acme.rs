@@ -179,9 +179,19 @@ pub fn nginx_proxy_snippet(port: u16) -> String {
     format!("location ^~ /.well-known/acme-challenge/ {{\n    proxy_pass http://127.0.0.1:{port};\n}}")
 }
 
+/// The folder the check is written into (AcmeCheck::Folder): the one chosen in Settings, or
+/// else this program's own folder, which the nginx include file points at, so pasting the
+/// include line is all nginx needs.
+pub fn webroot(cfg: &ServerConfig) -> PathBuf {
+    match cfg.acme_webroot.trim() {
+        "" => config_dir().join("letsencrypt-www"),
+        f => PathBuf::from(f),
+    }
+}
+
 /// The nginx lines that serve the check from `folder`.
 pub fn nginx_folder_snippet(folder: &str) -> String {
-    let f = if folder.trim().is_empty() { "C:/nginx/html".to_string() } else { folder.trim().replace('\\', "/") };
+    let f = folder.trim().replace('\\', "/");
     format!("location ^~ /.well-known/acme-challenge/ {{\n    root \"{f}\";\n    default_type text/plain;\n}}")
 }
 
@@ -204,7 +214,7 @@ pub fn nginx_include_line(site: bool) -> String {
 
 fn nginx_location(cfg: &ServerConfig) -> String {
     match cfg.acme_check {
-        AcmeCheck::Folder => nginx_folder_snippet(&cfg.acme_webroot),
+        AcmeCheck::Folder => nginx_folder_snippet(&webroot(cfg).display().to_string()),
         AcmeCheck::Port => nginx_proxy_snippet(if cfg.acme_http_port == 0 { 80 } else { cfg.acme_http_port }),
     }
 }
@@ -291,14 +301,11 @@ struct ChallengeServer {
 impl ChallengeServer {
     fn start(cfg: &ServerConfig) -> Result<Self, String> {
         if cfg.acme_check == AcmeCheck::Folder {
-            let root = cfg.acme_webroot.trim();
-            if root.is_empty() {
-                return Err("Choose the web server's folder for the Let's Encrypt check first.".into());
+            let root = webroot(cfg);
+            if !cfg.acme_webroot.trim().is_empty() && !root.is_dir() {
+                return Err(format!("The web server folder {} does not exist.", root.display()));
             }
-            if !std::path::Path::new(root).is_dir() {
-                return Err(format!("The web server folder {root} does not exist."));
-            }
-            let dir = PathBuf::from(root).join(".well-known").join("acme-challenge");
+            let dir = root.join(".well-known").join("acme-challenge");
             std::fs::create_dir_all(&dir).map_err(|e| format!("Cannot write to {}: {e}", dir.display()))?;
             return Ok(Self {
                 tokens: Arc::default(),
@@ -670,8 +677,20 @@ mod tests {
         }
         assert!(!f.exists(), "the file is removed afterwards");
         let _ = std::fs::remove_dir_all(&root);
-        let none = ServerConfig { acme_check: AcmeCheck::Folder, ..Default::default() };
-        assert!(ChallengeServer::start(&none).is_err());
+        // No folder chosen: this program's own folder, which the nginx include file points at.
+        super::super::config::test_dir();
+        let own = ServerConfig { acme_check: AcmeCheck::Folder, ..Default::default() };
+        let f = config_dir().join("letsencrypt-www").join(".well-known").join("acme-challenge").join("tok_2");
+        {
+            let s = ChallengeServer::start(&own).unwrap();
+            s.add("tok_2", "tok_2.thumb").unwrap();
+            assert_eq!(std::fs::read_to_string(&f).unwrap(), "tok_2.thumb");
+        }
+        assert!(!f.exists());
+        let own_root = config_dir().join("letsencrypt-www").display().to_string().replace('\\', "/");
+        assert!(nginx_location(&own).contains(&format!("root \"{own_root}\";")), "{}", nginx_location(&own));
+        let missing = ServerConfig { acme_check: AcmeCheck::Folder, acme_webroot: "Z:\\no\\such".into(), ..Default::default() };
+        assert!(ChallengeServer::start(&missing).is_err());
         assert!(nginx_proxy_snippet(8089).contains("proxy_pass http://127.0.0.1:8089;"));
         assert!(nginx_folder_snippet("C:\\nginx\\html").contains("root \"C:/nginx/html\";"));
     }
