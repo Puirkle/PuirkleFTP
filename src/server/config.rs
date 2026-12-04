@@ -19,6 +19,17 @@ pub enum TlsMode {
     Require,
 }
 
+/// How Let's Encrypt's check (http://domain/.well-known/acme-challenge/…) reaches this PC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum AcmeCheck {
+    /// This program answers on `acme_http_port` (80, or another port that nginx or the
+    /// router passes the check on to).
+    #[default]
+    Port,
+    /// Another web server (nginx, IIS…) serves the check from the folder `acme_webroot`.
+    Folder,
+}
+
 impl TlsMode {
     pub const ALL: [TlsMode; 3] = [TlsMode::Off, TlsMode::Allow, TlsMode::Require];
     pub fn label(self) -> &'static str {
@@ -236,6 +247,11 @@ pub struct ServerConfig {
     pub acme_agreed: bool,
     /// ACME directory URL; empty = Let's Encrypt. (For testing against other ACME servers.)
     pub acme_directory: String,
+    /// How the check reaches this PC, the port this program answers it on, and the web
+    /// server folder for AcmeCheck::Folder.
+    pub acme_check: AcmeCheck,
+    pub acme_http_port: u16,
+    pub acme_webroot: String,
     /// Window look and language.
     pub light_theme: bool,
     pub language: crate::i18n::Lang,
@@ -410,6 +426,9 @@ impl Default for ServerConfig {
             acme_email: String::new(),
             acme_agreed: false,
             acme_directory: String::new(),
+            acme_check: AcmeCheck::Port,
+            acme_http_port: 80,
+            acme_webroot: String::new(),
             light_theme: false,
             language: crate::i18n::Lang::default(),
             upload_block: String::new(),

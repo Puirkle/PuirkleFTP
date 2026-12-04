@@ -124,10 +124,26 @@ are encrypted the first time this version starts.
      the certificate within seconds and renews it by itself when a third of its lifetime is left; the
      new one is used without a restart. Let's Encrypt checks the domain over HTTP, so the domain must
      point to this server and **port 80** must reach this PC while a certificate is fetched (forward
-     it on the router; Windows Firewall is handled by the program's own rule). Port 80 must not be used
-     by another program such as IIS at that moment. Clients then connect with plain *FTPS* to the
-     domain name. The certificate is kept in `letsencrypt-cert.pem` / `letsencrypt-key.pem` in the
-     settings folder.
+     it on the router; Windows Firewall is handled by the program's own rule). Clients then connect
+     with plain *FTPS* to the domain name. The certificate is kept in `letsencrypt-cert.pem` /
+     `letsencrypt-key.pem` in the settings folder.
+
+     If **port 80 is already used** by nginx, IIS or another web server, the log names that program,
+     and you choose how the check reaches PuirkleFTP Server:
+     - **This program answers it on another port** (for example 8089). nginx passes the check on;
+       the window shows the lines to copy into nginx's `server` block for the domain:
+
+       ```nginx
+       location ^~ /.well-known/acme-challenge/ {
+           proxy_pass http://127.0.0.1:8089;
+       }
+       ```
+
+       Without nginx, forward the router's outside port 80 to that port instead.
+     - **Another web server serves it from its folder**: pick nginx's web folder (such as
+       `C:\nginx\html`). The program writes the check file into `.well-known\acme-challenge` there
+       and removes it afterwards. If nginx does not serve that folder for the domain yet, the window
+       shows a `location … { root …; }` block to add.
    - **speed limits** for the whole server (users and groups can have their own too)
    - **IP blocking**: addresses or ranges (such as `192.168.1.0/24`) to block, or to allow only.
      After 5 wrong passwords within 10 minutes, an address is banned for 60 minutes; the numbers

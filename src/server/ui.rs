@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, Align, Layout, RichText, TextWrapMode};
 
-use super::config::{self, normalize_vpath, Group, Mount, ServerConfig, TlsMode, User};
+use super::config::{self, normalize_vpath, AcmeCheck, Group, Mount, ServerConfig, TlsMode, User};
 use super::ftpd::{self, LogEvent, LogKind, ServerHandle, SessionView};
 use super::human_size;
 use super::ipfilter::IpRule;
@@ -1563,7 +1563,8 @@ impl ServerApp {
                     RichText::new(
                         tr("A free certificate that every FTP program trusts, so nobody has to accept a warning. \
                          Needs a domain name that points to this server, with port 80 reaching this PC \
-                         (Let's Encrypt checks the domain there). It is renewed automatically."),
+                         (Let's Encrypt checks the domain there). It is renewed automatically. If nginx or \
+                         another web server already uses port 80, choose below how it passes the check on."),
                     )
                     .small()
                     .color(muted()),
@@ -1589,6 +1590,50 @@ impl ServerApp {
                     ui.checkbox(&mut d.acme_agreed, tr("I agree to the"));
                     ui.hyperlink_to("Let's Encrypt Subscriber Agreement", acme::SUBSCRIBER_AGREEMENT);
                 });
+                ui.label(RichText::new(tr("How Let's Encrypt's check on port 80 reaches this program:")).small());
+                ui.radio_value(&mut d.acme_check, AcmeCheck::Port, tr("This program answers it itself, on port"));
+                if d.acme_check == AcmeCheck::Port {
+                    ui.horizontal(|ui| {
+                        ui.add_space(24.0);
+                        ui.add(egui::DragValue::new(&mut d.acme_http_port).range(1..=65535));
+                        if d.acme_http_port == 80 {
+                            ui.label(RichText::new(tr("80 = straight from the internet")).small().color(muted()));
+                        } else {
+                            ui.label(RichText::new(tr("nginx (or the router) must pass port 80 on to this port")).small().color(muted()));
+                        }
+                    });
+                    if d.acme_http_port != 80 {
+                        let snippet = acme::nginx_proxy_snippet(d.acme_http_port);
+                        Self::snippet_box(
+                            ui,
+                            tr("Add this to nginx's server block for the domain (port 80), then reload nginx:"),
+                            &snippet,
+                        );
+                        ui.label(
+                            RichText::new(tr("Without nginx: forward the router's outside port 80 to this PC's port above."))
+                                .small()
+                                .color(muted()),
+                        );
+                    }
+                }
+                ui.radio_value(&mut d.acme_check, AcmeCheck::Folder, tr("Another web server (nginx, IIS…) serves it from its folder"));
+                if d.acme_check == AcmeCheck::Folder {
+                    ui.horizontal(|ui| {
+                        ui.add_space(24.0);
+                        ui.add(egui::TextEdit::singleline(&mut d.acme_webroot).hint_text(tr("e.g. C:\\nginx\\html")).desired_width(220.0));
+                        if ui.button(tr("Browse…")).clicked() {
+                            if let Some(f) = rfd::FileDialog::new().pick_folder() {
+                                d.acme_webroot = f.display().to_string();
+                            }
+                        }
+                    });
+                    let snippet = acme::nginx_folder_snippet(&d.acme_webroot);
+                    Self::snippet_box(
+                        ui,
+                        tr("This program writes the check into .well-known\\acme-challenge in that folder. If nginx does not already serve that folder, add this to its server block for the domain (port 80):"),
+                        &snippet,
+                    );
+                }
                 if let Some(i) = &self.acme_info {
                     let left = i.days_left();
                     let text = format!(
@@ -1601,7 +1646,10 @@ impl ServerApp {
                 }
                 let saved = self.config.acme_domain == d.acme_domain
                     && self.config.acme_agreed == d.acme_agreed
-                    && self.config.acme_email == d.acme_email;
+                    && self.config.acme_email == d.acme_email
+                    && self.config.acme_check == d.acme_check
+                    && self.config.acme_http_port == d.acme_http_port
+                    && self.config.acme_webroot == d.acme_webroot;
                 let busy = self.acme_job.is_some() || acme::busy();
                 ui.horizontal(|ui| {
                     let ready = saved && d.acme_agreed && acme::domain_problem(&d.acme_domain).is_none() && !busy;
@@ -1826,6 +1874,19 @@ impl ServerApp {
                 Err(e) => self.info(LogKind::Err, format!("Could not change the Start menu shortcut: {e}")),
             }
         }
+    }
+
+    /// A few lines of configuration to copy, with a Copy button.
+    fn snippet_box(ui: &mut egui::Ui, intro: &str, text: &str) {
+        ui.label(RichText::new(intro).small().color(muted()));
+        egui::Frame::none().fill(pane_bg()).rounding(6.0).inner_margin(8.0).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(text).monospace().small());
+                if ui.small_button(tr("📋 Copy")).clicked() {
+                    ui.ctx().copy_text(text.to_string());
+                }
+            });
+        });
     }
 
     fn web_admin_section(&mut self, ui: &mut egui::Ui) {

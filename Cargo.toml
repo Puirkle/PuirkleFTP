@@ -1,6 +1,6 @@
 [package]
 name = "puirkle-ftp"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2021"
 description = "PuirkleFTP - a simple, friendly FTP / FTPS / SFTP client and FTP server"
 

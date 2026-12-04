@@ -2,7 +2,8 @@
 //!
 //! Let's Encrypt checks that the domain belongs to this PC by fetching
 //! `http://<domain>/.well-known/acme-challenge/<token>`, so while a certificate is being
-//! fetched, this program answers on port 80. The certificate is renewed automatically by
+//! fetched, this program answers on port 80 (or on another port that nginx or the router passes
+//! the check on to), or writes the answer into another web server's folder. The certificate is renewed automatically by
 //! the running server when a third of its lifetime is left.
 
 use std::collections::HashMap;
@@ -19,7 +20,7 @@ use instant_acme::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::config::{config_dir, ServerConfig};
+use super::config::{config_dir, AcmeCheck, ServerConfig};
 use super::ftpd::LogKind;
 
 pub const SUBSCRIBER_AGREEMENT: &str = "https://letsencrypt.org/repository/";
@@ -173,21 +174,92 @@ fn directory(cfg: &ServerConfig) -> String {
     }
 }
 
-/// Answers Let's Encrypt's check on port 80 while a certificate is being fetched.
+/// The nginx lines that pass the check on to this program on `port`.
+pub fn nginx_proxy_snippet(port: u16) -> String {
+    format!("location ^~ /.well-known/acme-challenge/ {{\n    proxy_pass http://127.0.0.1:{port};\n}}")
+}
+
+/// The nginx lines that serve the check from `folder`.
+pub fn nginx_folder_snippet(folder: &str) -> String {
+    let f = if folder.trim().is_empty() { "C:/nginx/html".to_string() } else { folder.trim().replace('\\', "/") };
+    format!("location ^~ /.well-known/acme-challenge/ {{\n    root {f};\n    default_type text/plain;\n}}")
+}
+
+/// Which program is listening on a TCP port, e.g. "nginx.exe".
+#[cfg(windows)]
+pub fn who_uses_port(port: u16) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = std::process::Command::new("netstat").args(["-ano", "-p", "TCP"]).creation_flags(CREATE_NO_WINDOW).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let pid = text.lines().find_map(|l| {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        // Proto  Local  Foreign  State  PID; a listening socket has foreign address 0.0.0.0:0.
+        (f.len() == 5 && f[0] == "TCP" && f[1].rsplit(':').next() == Some(&port.to_string()) && f[2].ends_with(":0"))
+            .then(|| f[4].parse::<u32>().ok())
+            .flatten()
+    })?;
+    if pid == 4 {
+        return Some("Windows (IIS or another program using HTTP.sys)".into());
+    }
+    let out = std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    let line = String::from_utf8_lossy(&out.stdout).lines().next()?.to_string();
+    let name = line.split("\",\"").next()?.trim_matches('"').to_string();
+    (!name.is_empty() && !name.starts_with("INFO")).then_some(name)
+}
+
+#[cfg(not(windows))]
+pub fn who_uses_port(_port: u16) -> Option<String> {
+    None
+}
+
+/// Answers Let's Encrypt's check while a certificate is being fetched: on a port, or by
+/// writing files into another web server's folder.
 struct ChallengeServer {
     tokens: Arc<Mutex<HashMap<String, String>>>,
     stop: Arc<AtomicBool>,
+    /// AcmeCheck::Folder: the challenge folder and the files written there.
+    folder: Option<PathBuf>,
+    written: Mutex<Vec<PathBuf>>,
 }
 
 impl ChallengeServer {
-    fn start() -> Result<Self, String> {
+    fn start(cfg: &ServerConfig) -> Result<Self, String> {
+        if cfg.acme_check == AcmeCheck::Folder {
+            let root = cfg.acme_webroot.trim();
+            if root.is_empty() {
+                return Err("Choose the web server's folder for the Let's Encrypt check first.".into());
+            }
+            if !std::path::Path::new(root).is_dir() {
+                return Err(format!("The web server folder {root} does not exist."));
+            }
+            let dir = PathBuf::from(root).join(".well-known").join("acme-challenge");
+            std::fs::create_dir_all(&dir).map_err(|e| format!("Cannot write to {}: {e}", dir.display()))?;
+            return Ok(Self {
+                tokens: Arc::default(),
+                stop: Arc::new(AtomicBool::new(true)),
+                folder: Some(dir),
+                written: Mutex::new(Vec::new()),
+            });
+        }
         // PUIRKLE_ACME_HTTP_PORT is only for tests against a local ACME server.
-        let port: u16 = std::env::var("PUIRKLE_ACME_HTTP_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(80);
+        let port: u16 = std::env::var("PUIRKLE_ACME_HTTP_PORT")
+            .ok()
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(if cfg.acme_http_port == 0 { 80 } else { cfg.acme_http_port });
         let v4 = TcpListener::bind(("0.0.0.0", port)).map_err(|e| match e.kind() {
-            std::io::ErrorKind::AddrInUse => format!(
-                "Port {port} is used by another program (often IIS or another web server). Let's Encrypt checks the \
-                 domain on port {port}, so stop that program while the certificate is fetched."
-            ),
+            std::io::ErrorKind::AddrInUse => {
+                let who = who_uses_port(port).unwrap_or_else(|| "another program".into());
+                format!(
+                    "Port {port} is used by {who}. Either stop it while the certificate is fetched, or under \
+                     Settings → Let's Encrypt choose how it reaches this PC: let {who} pass the check on to this \
+                     program on another port, or let it serve the check from its folder."
+                )
+            }
             _ => format!("Cannot listen on port {port} for the Let's Encrypt check: {e}"),
         })?;
         let mut listeners = vec![v4];
@@ -211,13 +283,34 @@ impl ChallengeServer {
                 }
             });
         }
-        Ok(Self { tokens, stop })
+        Ok(Self { tokens, stop, folder: None, written: Mutex::new(Vec::new()) })
+    }
+
+    fn add(&self, token: &str, key_auth: &str) -> Result<(), String> {
+        if let Some(dir) = &self.folder {
+            if token.is_empty() || !token.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+                return Err("Let's Encrypt sent an unexpected check name.".into());
+            }
+            let f = dir.join(token);
+            std::fs::write(&f, key_auth).map_err(|e| format!("Cannot write {}: {e}", f.display()))?;
+            if let Ok(mut w) = self.written.lock() {
+                w.push(f);
+            }
+        } else if let Ok(mut t) = self.tokens.lock() {
+            t.insert(token.to_string(), key_auth.to_string());
+        }
+        Ok(())
     }
 }
 
 impl Drop for ChallengeServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        if let Ok(w) = self.written.lock() {
+            for f in w.iter() {
+                let _ = std::fs::remove_file(f);
+            }
+        }
     }
 }
 
@@ -336,7 +429,7 @@ async fn obtain_async(cfg: &ServerConfig, progress: &dyn Fn(String)) -> Result<S
 
     let ids = [Identifier::Dns(domain.clone())];
     let mut order = account.new_order(&NewOrder::new(&ids)).await.map_err(friendly)?;
-    let server = ChallengeServer::start()?;
+    let server = ChallengeServer::start(cfg)?;
     {
         let mut auths = order.authorizations();
         while let Some(a) = auths.next().await {
@@ -348,9 +441,7 @@ async fn obtain_async(cfg: &ServerConfig, progress: &dyn Fn(String)) -> Result<S
             }
             let mut ch = a.challenge(ChallengeType::Http01).ok_or("Let's Encrypt offered no HTTP check for this domain.")?;
             let key_auth = ch.key_authorization().as_str().to_string();
-            if let Ok(mut t) = server.tokens.lock() {
-                t.insert(ch.token.clone(), key_auth);
-            }
+            server.add(&ch.token, &key_auth)?;
             ch.set_ready().await.map_err(friendly)?;
         }
     }
@@ -398,13 +489,14 @@ pub fn spawn_renewer(
     let _ = std::thread::Builder::new().name("letsencrypt".into()).spawn(move || {
         let mut next_try = std::time::Instant::now() + Duration::from_secs(3);
         let mut failures = 0u32;
-        let mut last_domain = String::new();
+        let mut last_domain = (String::new(), AcmeCheck::Port, 0u16, String::new());
         while !stop() {
             std::thread::sleep(Duration::from_secs(1));
             let c = cfg();
             // A changed domain is tried right away.
-            if c.acme_domain != last_domain {
-                last_domain = c.acme_domain.clone();
+            let key = (c.acme_domain.clone(), c.acme_check, c.acme_http_port, c.acme_webroot.clone());
+            if key != last_domain {
+                last_domain = key;
                 next_try = next_try.min(std::time::Instant::now() + Duration::from_secs(2));
                 failures = 0;
             }
@@ -468,9 +560,9 @@ mod tests {
 
     #[test]
     fn answers_challenge() {
-        std::env::set_var("PUIRKLE_ACME_HTTP_PORT", "58080");
-        let s = ChallengeServer::start().unwrap();
-        s.tokens.lock().unwrap().insert("tok".into(), "tok.thumb".into());
+        let cfg = ServerConfig { acme_http_port: 58080, ..Default::default() };
+        let s = ChallengeServer::start(&cfg).unwrap();
+        s.add("tok", "tok.thumb").unwrap();
         let get = |path: &str| {
             let mut c = TcpStream::connect(("127.0.0.1", 58080)).unwrap();
             write!(c, "GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
@@ -481,5 +573,37 @@ mod tests {
         let ok = get("/.well-known/acme-challenge/tok");
         assert!(ok.starts_with("HTTP/1.1 200") && ok.ends_with("tok.thumb"), "{ok}");
         assert!(get("/.well-known/acme-challenge/other").starts_with("HTTP/1.1 404"));
+    }
+
+    #[test]
+    fn port_in_use_names_the_program() {
+        let busy = TcpListener::bind(("0.0.0.0", 0)).unwrap();
+        let port = busy.local_addr().unwrap().port();
+        let me = std::env::current_exe().unwrap().file_name().unwrap().to_string_lossy().to_lowercase();
+        let who = who_uses_port(port).expect("netstat should find the listener").to_lowercase();
+        assert_eq!(who, me);
+        let cfg = ServerConfig { acme_http_port: port, ..Default::default() };
+        let e = ChallengeServer::start(&cfg).err().unwrap();
+        assert!(e.to_lowercase().contains(&me), "{e}");
+    }
+
+    #[test]
+    fn writes_check_into_web_server_folder() {
+        let root = std::env::temp_dir().join(format!("puirkle-acme-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let cfg = ServerConfig { acme_check: AcmeCheck::Folder, acme_webroot: root.display().to_string(), ..Default::default() };
+        let f = root.join(".well-known").join("acme-challenge").join("tok_1");
+        {
+            let s = ChallengeServer::start(&cfg).unwrap();
+            s.add("tok_1", "tok_1.thumb").unwrap();
+            assert_eq!(std::fs::read_to_string(&f).unwrap(), "tok_1.thumb");
+            assert!(s.add("../evil", "x").is_err());
+        }
+        assert!(!f.exists(), "the file is removed afterwards");
+        let _ = std::fs::remove_dir_all(&root);
+        let none = ServerConfig { acme_check: AcmeCheck::Folder, ..Default::default() };
+        assert!(ChallengeServer::start(&none).is_err());
+        assert!(nginx_proxy_snippet(8089).contains("proxy_pass http://127.0.0.1:8089;"));
+        assert!(nginx_folder_snippet("C:\\nginx\\html").contains("root C:/nginx/html;"));
     }
 }
