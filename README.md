@@ -130,20 +130,21 @@ are encrypted the first time this version starts.
 
      If **port 80 is already used** by nginx, IIS or another web server, the log names that program,
      and you choose how the check reaches PuirkleFTP Server:
-     - **This program answers it on another port** (for example 8089). nginx passes the check on;
-       the window shows the lines to copy into nginx's `server` block for the domain:
-
-       ```nginx
-       location ^~ /.well-known/acme-challenge/ {
-           proxy_pass http://127.0.0.1:8089;
-       }
-       ```
-
-       Without nginx, forward the router's outside port 80 to that port instead.
+     - **This program answers it on another port** (for example 8089), and nginx passes the check
+       on. Without nginx, forward the router's outside port 80 to that port instead.
      - **Another web server serves it from its folder**: pick nginx's web folder (such as
        `C:\nginx\html`). The program writes the check file into `.well-known\acme-challenge` there
-       and removes it afterwards. If nginx does not serve that folder for the domain yet, the window
-       shows a `location … { root …; }` block to add.
+       and removes it afterwards.
+
+     For nginx, paste the one line the window shows (with a Copy button) into nginx's `server`
+     block for the domain, once, and reload nginx:
+
+     ```nginx
+     include "C:/ProgramData/PuirkleFTP/nginx-letsencrypt.conf";
+     ```
+
+     PuirkleFTP Server writes that file and keeps it matching the settings (the port to pass the
+     check to, or the folder to serve it from). After changing those settings, save and reload nginx.
    - **speed limits** for the whole server (users and groups can have their own too)
    - **IP blocking**: addresses or ranges (such as `192.168.1.0/24`) to block, or to allow only.
      After 5 wrong passwords within 10 minutes, an address is banned for 60 minutes; the numbers

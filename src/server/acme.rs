@@ -182,7 +182,46 @@ pub fn nginx_proxy_snippet(port: u16) -> String {
 /// The nginx lines that serve the check from `folder`.
 pub fn nginx_folder_snippet(folder: &str) -> String {
     let f = if folder.trim().is_empty() { "C:/nginx/html".to_string() } else { folder.trim().replace('\\', "/") };
-    format!("location ^~ /.well-known/acme-challenge/ {{\n    root {f};\n    default_type text/plain;\n}}")
+    format!("location ^~ /.well-known/acme-challenge/ {{\n    root \"{f}\";\n    default_type text/plain;\n}}")
+}
+
+/// Whether nginx (or another web server) is part of the check with these settings.
+pub fn uses_nginx(cfg: &ServerConfig) -> bool {
+    cfg.acme_check == AcmeCheck::Folder || cfg.acme_http_port != 80
+}
+
+/// The file nginx includes; this program keeps it up to date with the settings.
+pub fn nginx_include_path() -> PathBuf {
+    config_dir().join("nginx-letsencrypt.conf")
+}
+
+/// The one line to paste into nginx's `server` block.
+pub fn nginx_include_line() -> String {
+    format!("include \"{}\";", nginx_include_path().display().to_string().replace('\\', "/"))
+}
+
+/// What the include file holds for these settings.
+pub fn nginx_conf(cfg: &ServerConfig) -> String {
+    let body = match cfg.acme_check {
+        AcmeCheck::Folder => nginx_folder_snippet(&cfg.acme_webroot),
+        AcmeCheck::Port => nginx_proxy_snippet(if cfg.acme_http_port == 0 { 80 } else { cfg.acme_http_port }),
+    };
+    format!(
+        "# Written by PuirkleFTP Server for the Let's Encrypt check. Changes here are overwritten;\n\
+         # change the settings in PuirkleFTP Server instead, then reload nginx.\n{body}\n"
+    )
+}
+
+/// Write the include file when it is missing or out of date. Returns true when it changed
+/// (nginx must then be reloaded).
+pub fn write_nginx_include(cfg: &ServerConfig) -> Result<bool, String> {
+    let path = nginx_include_path();
+    let text = nginx_conf(cfg);
+    if std::fs::read_to_string(&path).is_ok_and(|t| t == text) {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(config_dir()).map_err(|e| e.to_string())?;
+    write_atomic(&path, &text).map(|_| true).map_err(|e| format!("Cannot write {}: {e}", path.display()))
 }
 
 /// Which program is listening on a TCP port, e.g. "nginx.exe".
@@ -427,6 +466,11 @@ async fn obtain_async(cfg: &ServerConfig, progress: &dyn Fn(String)) -> Result<S
         }
     };
 
+    if uses_nginx(cfg) {
+        if write_nginx_include(cfg)? {
+            progress(format!("{} was updated; reload nginx if the check fails.", nginx_include_path().display()));
+        }
+    }
     let ids = [Identifier::Dns(domain.clone())];
     let mut order = account.new_order(&NewOrder::new(&ids)).await.map_err(friendly)?;
     let server = ChallengeServer::start(cfg)?;
@@ -604,6 +648,25 @@ mod tests {
         let none = ServerConfig { acme_check: AcmeCheck::Folder, ..Default::default() };
         assert!(ChallengeServer::start(&none).is_err());
         assert!(nginx_proxy_snippet(8089).contains("proxy_pass http://127.0.0.1:8089;"));
-        assert!(nginx_folder_snippet("C:\\nginx\\html").contains("root C:/nginx/html;"));
+        assert!(nginx_folder_snippet("C:\\nginx\\html").contains("root \"C:/nginx/html\";"));
+    }
+
+    #[test]
+    fn nginx_include_file() {
+        super::super::config::test_dir();
+        let mut cfg = ServerConfig { acme_http_port: 8089, ..Default::default() };
+        assert!(uses_nginx(&cfg));
+        assert!(!uses_nginx(&ServerConfig::default()));
+        let _ = std::fs::remove_file(nginx_include_path());
+        assert!(write_nginx_include(&cfg).unwrap());
+        assert!(!write_nginx_include(&cfg).unwrap(), "unchanged file is not rewritten");
+        let text = std::fs::read_to_string(nginx_include_path()).unwrap();
+        assert!(text.contains("proxy_pass http://127.0.0.1:8089;"), "{text}");
+        cfg.acme_check = AcmeCheck::Folder;
+        cfg.acme_webroot = "D:\\web site".into();
+        assert!(write_nginx_include(&cfg).unwrap());
+        assert!(std::fs::read_to_string(nginx_include_path()).unwrap().contains("root \"D:/web site\";"));
+        let line = nginx_include_line();
+        assert!(line.starts_with("include \"") && line.ends_with("nginx-letsencrypt.conf\";") && !line.contains('\\'), "{line}");
     }
 }

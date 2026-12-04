@@ -433,6 +433,7 @@ impl ServerApp {
         match self.config.save() {
             Ok(()) => {
                 self.cfg_seen = std::fs::metadata(config::config_file()).and_then(|m| m.modified()).ok();
+                self.update_nginx_include();
                 if let Some(h) = &self.server {
                     h.update_config(self.config.clone());
                 }
@@ -830,6 +831,7 @@ impl ServerApp {
                             self.shares = super::shares::load();
                         }
                         if t == Tab::Settings {
+                            self.update_nginx_include();
                             if self.sftp_fp.is_none() {
                                 self.sftp_fp = super::sftpd::fingerprint();
                             }
@@ -1603,12 +1605,6 @@ impl ServerApp {
                         }
                     });
                     if d.acme_http_port != 80 {
-                        let snippet = acme::nginx_proxy_snippet(d.acme_http_port);
-                        Self::snippet_box(
-                            ui,
-                            tr("Add this to nginx's server block for the domain (port 80), then reload nginx:"),
-                            &snippet,
-                        );
                         ui.label(
                             RichText::new(tr("Without nginx: forward the router's outside port 80 to this PC's port above."))
                                 .small()
@@ -1627,11 +1623,22 @@ impl ServerApp {
                             }
                         }
                     });
-                    let snippet = acme::nginx_folder_snippet(&d.acme_webroot);
+                    ui.label(
+                        RichText::new(tr("This program writes the check into .well-known\\acme-challenge in that folder."))
+                            .small()
+                            .color(muted()),
+                    );
+                }
+                if acme::uses_nginx(d) {
                     Self::snippet_box(
                         ui,
-                        tr("This program writes the check into .well-known\\acme-challenge in that folder. If nginx does not already serve that folder, add this to its server block for the domain (port 80):"),
-                        &snippet,
+                        tr("With nginx, paste this line once into its server block for the domain (port 80), then reload nginx:"),
+                        &acme::nginx_include_line(),
+                    );
+                    ui.label(
+                        RichText::new(tr("PuirkleFTP Server keeps that file up to date. After changing the port or folder here, save and reload nginx."))
+                            .small()
+                            .color(muted()),
                     );
                 }
                 if let Some(i) = &self.acme_info {
@@ -1873,6 +1880,18 @@ impl ServerApp {
                 Ok(()) => self.info(LogKind::Ok, "Removed from the Start menu."),
                 Err(e) => self.info(LogKind::Err, format!("Could not change the Start menu shortcut: {e}")),
             }
+        }
+    }
+
+    /// Keep nginx-letsencrypt.conf in step with the saved settings.
+    fn update_nginx_include(&mut self) {
+        if !acme::uses_nginx(&self.config) {
+            return;
+        }
+        match acme::write_nginx_include(&self.config) {
+            Ok(true) => self.info(LogKind::Info, trf("{} updated; reload nginx", &[&acme::nginx_include_path().display()])),
+            Ok(false) => {}
+            Err(e) => self.info(LogKind::Err, e),
         }
     }
 
