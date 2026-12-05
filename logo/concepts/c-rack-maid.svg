@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <!-- C: a server rack wearing Puirkle's hair and headband, a folder sliding out of the bottom bay -->
+  <g stroke="#1E1E24" stroke-width="6" stroke-linejoin="round" stroke-linecap="round">
+    <!-- side hair -->
+    <path d="M44 96 L44 196 Q56 188 66 198 L66 96 Z" fill="#3DDC4A"/>
+    <path d="M212 96 L212 196 Q200 188 190 198 L190 96 Z" fill="#3DDC4A"/>
+    <!-- rack body -->
+    <rect x="58" y="70" width="140" height="172" rx="16" fill="#2B2D35"/>
+    <!-- face unit -->
+    <rect x="72" y="104" width="112" height="62" rx="8" fill="#FBEDE2" stroke-width="4"/>
+    <ellipse cx="106" cy="134" rx="10" ry="13" fill="#C62828" stroke-width="4"/>
+    <ellipse cx="150" cy="134" rx="10" ry="13" fill="#C62828" stroke-width="4"/>
+    <path d="M94 118h24M138 118h24" fill="none" stroke-width="5"/>
+    <path d="M118 150 Q128 164 138 150 Z" fill="#E7785E" stroke-width="3.5"/>
+    <path d="M122 150 L127 150 L124.5 156 Z" fill="#FFFFFF" stroke-width="2"/>
+    <!-- drive unit with LED -->
+    <rect x="72" y="176" width="112" height="24" rx="6" fill="#3A3D48" stroke-width="4"/>
+    <circle cx="170" cy="188" r="5" fill="#4BE15A" stroke="none"/>
+    <path d="M84 188h40" stroke="#6B6F7D" stroke-width="4"/>
+    <!-- folder sliding out of the bottom bay -->
+    <rect x="72" y="210" width="112" height="22" rx="6" fill="#14151A" stroke-width="4"/>
+    <path d="M96 222 L96 206 Q96 200 102 200 L120 200 L126 206 L158 206 Q164 206 164 212 L164 222 Z" fill="#F7C64B" stroke-width="4"/>
+    <!-- bangs over the top of the rack -->
+    <path d="M50 108 L50 74 C70 30 186 30 206 74 L206 108 Q198 92 190 102 Q182 84 170 100 Q160 82 150 98 Q140 80 128 98 Q116 80 106 98 Q96 82 86 100 Q74 84 66 102 Q58 92 50 108 Z" fill="#3DDC4A"/>
+    <!-- headband + frill + bow -->
+    <path d="M48 66 Q128 0 208 66" fill="none" stroke="#FFFFFF" stroke-width="20"/>
+    <path d="M48 66 Q128 0 208 66" fill="none" stroke-width="4"/>
+    <path d="M56 74 Q128 16 200 74" fill="none" stroke-width="11"/>
+    <path d="M70 52 L48 34 L48 68 Z M70 52 L92 34 L92 68 Z" fill="#FFFFFF"/>
+    <circle cx="70" cy="52" r="7" fill="#FFFFFF"/>
+  </g>
+</svg>

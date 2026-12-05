@@ -52,7 +52,7 @@ pub fn add(name: &str, description: &str, server: bool) -> Result<(), String> {
     let state = state_dir().ok_or("config folder not found")?;
     std::fs::create_dir_all(&state).map_err(|e| e.to_string())?;
     let icon = state.join(if server { "PuirkleFTP-Server.ico" } else { "PuirkleFTP.ico" });
-    std::fs::write(&icon, ico_bytes(&crate::theme::app_icon(server))).map_err(|e| e.to_string())?;
+    std::fs::write(&icon, ICON).map_err(|e| e.to_string())?;
     run_powershell(
         "$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:P_LNK); \
          $s.TargetPath = $env:P_EXE; $s.WorkingDirectory = Split-Path $env:P_EXE; \
@@ -104,53 +104,5 @@ fn run_powershell(_script: &str, _env: &[(&str, String)]) -> Result<(), String> 
     Err("Start menu shortcuts are only made on Windows".into())
 }
 
-/// A .ico file (one 32-bit image) from the window icon.
-fn ico_bytes(icon: &eframe::egui::IconData) -> Vec<u8> {
-    let (w, h) = (icon.width, icon.height);
-    let mask_row = ((w + 31) / 32) * 4;
-    let img_len = 40 + w * h * 4 + mask_row * h;
-    let mut v = Vec::with_capacity(22 + img_len as usize);
-    v.extend_from_slice(&[0, 0, 1, 0, 1, 0]); // header: icon, 1 image
-    v.push(w as u8);
-    v.push(h as u8);
-    v.extend_from_slice(&[0, 0, 1, 0, 32, 0]);
-    v.extend_from_slice(&img_len.to_le_bytes());
-    v.extend_from_slice(&22u32.to_le_bytes());
-    // BITMAPINFOHEADER (height doubled for the AND mask)
-    v.extend_from_slice(&40u32.to_le_bytes());
-    v.extend_from_slice(&(w as i32).to_le_bytes());
-    v.extend_from_slice(&((h * 2) as i32).to_le_bytes());
-    v.extend_from_slice(&1u16.to_le_bytes());
-    v.extend_from_slice(&32u16.to_le_bytes());
-    v.extend_from_slice(&[0u8; 24]);
-    for y in (0..h).rev() {
-        for x in 0..w {
-            let i = ((y * w + x) * 4) as usize;
-            let p = &icon.rgba[i..i + 4];
-            v.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
-        }
-    }
-    v.extend(std::iter::repeat(0u8).take((mask_row * h) as usize));
-    v
-}
-
-#[cfg(test)]
-mod tests {
-    /// Writes the installer's icons: `cargo test write_installer_icons -- --ignored`.
-    #[test]
-    #[ignore]
-    fn write_installer_icons() {
-        for (server, name) in [(false, "PuirkleFTP.ico"), (true, "PuirkleFTP-Server.ico")] {
-            std::fs::write(format!("installer/{name}"), super::ico_bytes(&crate::theme::app_icon(server))).unwrap();
-        }
-    }
-
-    #[test]
-    fn ico_layout() {
-        let icon = crate::theme::app_icon(false);
-        let b = super::ico_bytes(&icon);
-        assert_eq!(&b[0..6], &[0, 0, 1, 0, 1, 0]);
-        let len = u32::from_le_bytes(b[14..18].try_into().unwrap()) as usize;
-        assert_eq!(b.len(), 22 + len);
-    }
-}
+/// The logo as a Windows icon (16-256 px), the same file the installer and the .exe use.
+const ICON: &[u8] = include_bytes!("../installer/PuirkleFTP.ico");

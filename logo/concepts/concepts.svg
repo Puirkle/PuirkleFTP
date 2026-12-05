@@ -1,0 +1,369 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1600" height="840" viewBox="0 0 1600 840"><rect width="1600" height="840" fill="#f7f7f4"/><text x="60" y="78" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="40" font-weight="700" fill="#161616">Logo concepts</text><text x="60" y="116" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="20" fill="#6b6b6b">Concepts for review — pick a direction (or tell me what you like in each).</text><rect x="60" y="150" width="474.667" height="630" rx="18" fill="#fff" stroke="#e4e4e0" stroke-width="1"/><g><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" x="90" y="190" width="414.667" height="300" preserveAspectRatio="xMidYMid meet">
+  <!-- A: Puirkle peeks over a server rack, holding a folder -->
+  <g stroke="#1E1E24" stroke-width="5" stroke-linejoin="round" stroke-linecap="round">
+    <!-- server rack -->
+    <rect x="140" y="52" width="100" height="186" rx="14" fill="#2B2D35"/>
+    <g fill="#3A3D48" stroke-width="3">
+      <rect x="152" y="70" width="76" height="34" rx="6"/>
+      <rect x="152" y="114" width="76" height="34" rx="6"/>
+      <rect x="152" y="158" width="76" height="34" rx="6"/>
+    </g>
+    <g fill="#4BE15A" stroke="none">
+      <circle cx="214" cy="87" r="6"/><circle cx="214" cy="131" r="6"/><circle cx="214" cy="175" r="6"/>
+    </g>
+    <g stroke="#6B6F7D" stroke-width="4"><path d="M164 87h28M164 131h28M164 175h28"/></g>
+    <!-- head -->
+    <g transform="translate(-12 -6) scale(0.82)">
+      <path d="M40 210 L40 118 C40 64 80 30 128 30 C176 30 216 64 216 118 L216 210 C204 200 192 204 184 214 L184 150 L72 150 L72 214 C64 204 52 200 40 210 Z" fill="#3DDC4A"/>
+      <path d="M70 140 L30 118 L72 168 Z" fill="#F6E1CF"/>
+      <path d="M186 140 L226 118 L184 168 Z" fill="#F6E1CF"/>
+      <ellipse cx="128" cy="146" rx="60" ry="54" fill="#FBEDE2"/>
+      <path d="M64 140 L64 112 C80 64 176 64 192 112 L192 140 Q184 124 176 134 Q168 112 156 132 Q146 110 136 130 Q128 108 120 130 Q110 110 100 132 Q88 112 80 134 Q72 124 64 140 Z" fill="#3DDC4A"/>
+      <path d="M44 98 Q128 4 212 98" fill="none" stroke="#FFFFFF" stroke-width="22"/>
+      <path d="M44 98 Q128 4 212 98" fill="none" stroke-width="5"/>
+      <path d="M52 106 Q128 22 204 106" fill="none" stroke-width="12"/>
+      <path d="M62 84 L38 66 L40 100 Z M62 84 L86 64 L84 100 Z" fill="#FFFFFF"/>
+      <circle cx="62" cy="84" r="7" fill="#FFFFFF"/>
+      <ellipse cx="104" cy="160" rx="13" ry="16" fill="#C62828"/>
+      <ellipse cx="152" cy="160" rx="13" ry="16" fill="#C62828"/>
+      <path d="M88 143h30M138 143h30" fill="none" stroke-width="6"/>
+      <path d="M114 182 Q128 202 142 182 Z" fill="#E7785E"/>
+      <path d="M120 182 L126 182 L123 190 Z" fill="#FFFFFF" stroke-width="2.5"/>
+    </g>
+    <!-- folder held in front -->
+    <path d="M18 160 L18 236 Q18 244 26 244 L150 244 Q158 244 158 236 L158 172 Q158 166 152 166 L82 166 L72 154 L26 154 Q18 154 18 160 Z" fill="#E8A92E"/>
+    <path d="M14 182 Q14 176 20 176 L160 176 Q166 176 165 182 L158 238 Q157 244 150 244 L26 244 Q20 244 19 238 Z" fill="#F7C64B"/>
+  </g>
+</svg>
+</g><g><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" x="90" y="516" width="64" height="64" preserveAspectRatio="xMidYMid meet">
+  <!-- A: Puirkle peeks over a server rack, holding a folder -->
+  <g stroke="#1E1E24" stroke-width="5" stroke-linejoin="round" stroke-linecap="round">
+    <!-- server rack -->
+    <rect x="140" y="52" width="100" height="186" rx="14" fill="#2B2D35"/>
+    <g fill="#3A3D48" stroke-width="3">
+      <rect x="152" y="70" width="76" height="34" rx="6"/>
+      <rect x="152" y="114" width="76" height="34" rx="6"/>
+      <rect x="152" y="158" width="76" height="34" rx="6"/>
+    </g>
+    <g fill="#4BE15A" stroke="none">
+      <circle cx="214" cy="87" r="6"/><circle cx="214" cy="131" r="6"/><circle cx="214" cy="175" r="6"/>
+    </g>
+    <g stroke="#6B6F7D" stroke-width="4"><path d="M164 87h28M164 131h28M164 175h28"/></g>
+    <!-- head -->
+    <g transform="translate(-12 -6) scale(0.82)">
+      <path d="M40 210 L40 118 C40 64 80 30 128 30 C176 30 216 64 216 118 L216 210 C204 200 192 204 184 214 L184 150 L72 150 L72 214 C64 204 52 200 40 210 Z" fill="#3DDC4A"/>
+      <path d="M70 140 L30 118 L72 168 Z" fill="#F6E1CF"/>
+      <path d="M186 140 L226 118 L184 168 Z" fill="#F6E1CF"/>
+      <ellipse cx="128" cy="146" rx="60" ry="54" fill="#FBEDE2"/>
+      <path d="M64 140 L64 112 C80 64 176 64 192 112 L192 140 Q184 124 176 134 Q168 112 156 132 Q146 110 136 130 Q128 108 120 130 Q110 110 100 132 Q88 112 80 134 Q72 124 64 140 Z" fill="#3DDC4A"/>
+      <path d="M44 98 Q128 4 212 98" fill="none" stroke="#FFFFFF" stroke-width="22"/>
+      <path d="M44 98 Q128 4 212 98" fill="none" stroke-width="5"/>
+      <path d="M52 106 Q128 22 204 106" fill="none" stroke-width="12"/>
+      <path d="M62 84 L38 66 L40 100 Z M62 84 L86 64 L84 100 Z" fill="#FFFFFF"/>
+      <circle cx="62" cy="84" r="7" fill="#FFFFFF"/>
+      <ellipse cx="104" cy="160" rx="13" ry="16" fill="#C62828"/>
+      <ellipse cx="152" cy="160" rx="13" ry="16" fill="#C62828"/>
+      <path d="M88 143h30M138 143h30" fill="none" stroke-width="6"/>
+      <path d="M114 182 Q128 202 142 182 Z" fill="#E7785E"/>
+      <path d="M120 182 L126 182 L123 190 Z" fill="#FFFFFF" stroke-width="2.5"/>
+    </g>
+    <!-- folder held in front -->
+    <path d="M18 160 L18 236 Q18 244 26 244 L150 244 Q158 244 158 236 L158 172 Q158 166 152 166 L82 166 L72 154 L26 154 Q18 154 18 160 Z" fill="#E8A92E"/>
+    <path d="M14 182 Q14 176 20 176 L160 176 Q166 176 165 182 L158 238 Q157 244 150 244 L26 244 Q20 244 19 238 Z" fill="#F7C64B"/>
+  </g>
+</svg>
+</g><text x="122" y="600" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#8a8a8a" text-anchor="middle">64px</text><g><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" x="180" y="548" width="32" height="32" preserveAspectRatio="xMidYMid meet">
+  <!-- A: Puirkle peeks over a server rack, holding a folder -->
+  <g stroke="#1E1E24" stroke-width="5" stroke-linejoin="round" stroke-linecap="round">
+    <!-- server rack -->
+    <rect x="140" y="52" width="100" height="186" rx="14" fill="#2B2D35"/>
+    <g fill="#3A3D48" stroke-width="3">
+      <rect x="152" y="70" width="76" height="34" rx="6"/>
+      <rect x="152" y="114" width="76" height="34" rx="6"/>
+      <rect x="152" y="158" width="76" height="34" rx="6"/>
+    </g>
+    <g fill="#4BE15A" stroke="none">
+      <circle cx="214" cy="87" r="6"/><circle cx="214" cy="131" r="6"/><circle cx="214" cy="175" r="6"/>
+    </g>
+    <g stroke="#6B6F7D" stroke-width="4"><path d="M164 87h28M164 131h28M164 175h28"/></g>
+    <!-- head -->
+    <g transform="translate(-12 -6) scale(0.82)">
+      <path d="M40 210 L40 118 C40 64 80 30 128 30 C176 30 216 64 216 118 L216 210 C204 200 192 204 184 214 L184 150 L72 150 L72 214 C64 204 52 200 40 210 Z" fill="#3DDC4A"/>
+      <path d="M70 140 L30 118 L72 168 Z" fill="#F6E1CF"/>
+      <path d="M186 140 L226 118 L184 168 Z" fill="#F6E1CF"/>
+      <ellipse cx="128" cy="146" rx="60" ry="54" fill="#FBEDE2"/>
+      <path d="M64 140 L64 112 C80 64 176 64 192 112 L192 140 Q184 124 176 134 Q168 112 156 132 Q146 110 136 130 Q128 108 120 130 Q110 110 100 132 Q88 112 80 134 Q72 124 64 140 Z" fill="#3DDC4A"/>
+      <path d="M44 98 Q128 4 212 98" fill="none" stroke="#FFFFFF" stroke-width="22"/>
+      <path d="M44 98 Q128 4 212 98" fill="none" stroke-width="5"/>
+      <path d="M52 106 Q128 22 204 106" fill="none" stroke-width="12"/>
+      <path d="M62 84 L38 66 L40 100 Z M62 84 L86 64 L84 100 Z" fill="#FFFFFF"/>
+      <circle cx="62" cy="84" r="7" fill="#FFFFFF"/>
+      <ellipse cx="104" cy="160" rx="13" ry="16" fill="#C62828"/>
+      <ellipse cx="152" cy="160" rx="13" ry="16" fill="#C62828"/>
+      <path d="M88 143h30M138 143h30" fill="none" stroke-width="6"/>
+      <path d="M114 182 Q128 202 142 182 Z" fill="#E7785E"/>
+      <path d="M120 182 L126 182 L123 190 Z" fill="#FFFFFF" stroke-width="2.5"/>
+    </g>
+    <!-- folder held in front -->
+    <path d="M18 160 L18 236 Q18 244 26 244 L150 244 Q158 244 158 236 L158 172 Q158 166 152 166 L82 166 L72 154 L26 154 Q18 154 18 160 Z" fill="#E8A92E"/>
+    <path d="M14 182 Q14 176 20 176 L160 176 Q166 176 165 182 L158 238 Q157 244 150 244 L26 244 Q20 244 19 238 Z" fill="#F7C64B"/>
+  </g>
+</svg>
+</g><text x="196" y="600" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#8a8a8a" text-anchor="middle">32px</text><g><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" x="238" y="564" width="16" height="16" preserveAspectRatio="xMidYMid meet">
+  <!-- A: Puirkle peeks over a server rack, holding a folder -->
+  <g stroke="#1E1E24" stroke-width="5" stroke-linejoin="round" stroke-linecap="round">
+    <!-- server rack -->
+    <rect x="140" y="52" width="100" height="186" rx="14" fill="#2B2D35"/>
+    <g fill="#3A3D48" stroke-width="3">
+      <rect x="152" y="70" width="76" height="34" rx="6"/>
+      <rect x="152" y="114" width="76" height="34" rx="6"/>
+      <rect x="152" y="158" width="76" height="34" rx="6"/>
+    </g>
+    <g fill="#4BE15A" stroke="none">
+      <circle cx="214" cy="87" r="6"/><circle cx="214" cy="131" r="6"/><circle cx="214" cy="175" r="6"/>
+    </g>
+    <g stroke="#6B6F7D" stroke-width="4"><path d="M164 87h28M164 131h28M164 175h28"/></g>
+    <!-- head -->
+    <g transform="translate(-12 -6) scale(0.82)">
+      <path d="M40 210 L40 118 C40 64 80 30 128 30 C176 30 216 64 216 118 L216 210 C204 200 192 204 184 214 L184 150 L72 150 L72 214 C64 204 52 200 40 210 Z" fill="#3DDC4A"/>
+      <path d="M70 140 L30 118 L72 168 Z" fill="#F6E1CF"/>
+      <path d="M186 140 L226 118 L184 168 Z" fill="#F6E1CF"/>
+      <ellipse cx="128" cy="146" rx="60" ry="54" fill="#FBEDE2"/>
+      <path d="M64 140 L64 112 C80 64 176 64 192 112 L192 140 Q184 124 176 134 Q168 112 156 132 Q146 110 136 130 Q128 108 120 130 Q110 110 100 132 Q88 112 80 134 Q72 124 64 140 Z" fill="#3DDC4A"/>
+      <path d="M44 98 Q128 4 212 98" fill="none" stroke="#FFFFFF" stroke-width="22"/>
+      <path d="M44 98 Q128 4 212 98" fill="none" stroke-width="5"/>
+      <path d="M52 106 Q128 22 204 106" fill="none" stroke-width="12"/>
+      <path d="M62 84 L38 66 L40 100 Z M62 84 L86 64 L84 100 Z" fill="#FFFFFF"/>
+      <circle cx="62" cy="84" r="7" fill="#FFFFFF"/>
+      <ellipse cx="104" cy="160" rx="13" ry="16" fill="#C62828"/>
+      <ellipse cx="152" cy="160" rx="13" ry="16" fill="#C62828"/>
+      <path d="M88 143h30M138 143h30" fill="none" stroke-width="6"/>
+      <path d="M114 182 Q128 202 142 182 Z" fill="#E7785E"/>
+      <path d="M120 182 L126 182 L123 190 Z" fill="#FFFFFF" stroke-width="2.5"/>
+    </g>
+    <!-- folder held in front -->
+    <path d="M18 160 L18 236 Q18 244 26 244 L150 244 Q158 244 158 236 L158 172 Q158 166 152 166 L82 166 L72 154 L26 154 Q18 154 18 160 Z" fill="#E8A92E"/>
+    <path d="M14 182 Q14 176 20 176 L160 176 Q166 176 165 182 L158 238 Q157 244 150 244 L26 244 Q20 244 19 238 Z" fill="#F7C64B"/>
+  </g>
+</svg>
+</g><text x="246" y="600" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#8a8a8a" text-anchor="middle">16px</text><text x="90.0" y="636" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="26" font-weight="700" fill="#161616">A · Puirkle at the rack</text><text x="90.0" y="670" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="19" fill="#555">The mascot holds your file in front of her</text><text x="90.0" y="696" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="19" fill="#555">server</text><rect x="562.667" y="150" width="474.667" height="630" rx="18" fill="#fff" stroke="#161616" stroke-width="2"/><g><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" x="592.667" y="190" width="414.667" height="300" preserveAspectRatio="xMidYMid meet">
+  <!-- B: the folder IS Puirkle - green folder, maid-frill tab, pointed ears, red eyes, fang -->
+  <g stroke="#1E1E24" stroke-width="7" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M44 132 L8 104 L44 180 Z" fill="#F6E1CF"/>
+    <path d="M212 132 L248 104 L212 180 Z" fill="#F6E1CF"/>
+    <!-- back panel with tab -->
+    <path d="M36 70 Q36 58 48 58 L108 58 L124 76 L208 76 Q220 76 220 88 L220 200 L36 200 Z" fill="#23A83A"/>
+    <!-- maid frill + headband along the tab -->
+    <path d="M40 58 Q50 40 60 56 Q70 40 80 56 Q90 40 100 56 Q108 44 114 62" fill="#FFFFFF" stroke-width="5"/>
+    <path d="M38 64 L110 64" stroke-width="9"/>
+    <!-- bow on the tab -->
+    <path d="M112 66 L94 52 L96 80 Z M112 66 L130 52 L128 80 Z" fill="#FFFFFF" stroke-width="5"/>
+    <circle cx="112" cy="66" r="6" fill="#FFFFFF" stroke-width="5"/>
+    <!-- front panel -->
+    <rect x="30" y="98" width="196" height="126" rx="16" fill="#3DDC4A"/>
+    <!-- face -->
+    <ellipse cx="94" cy="160" rx="17" ry="22" fill="#C62828"/>
+    <ellipse cx="162" cy="160" rx="17" ry="22" fill="#C62828"/>
+    <path d="M74 132h38M144 132h38" fill="none" stroke-width="8"/>
+    <path d="M108 190 Q128 216 148 190 Z" fill="#E7785E" stroke-width="5"/>
+    <path d="M116 190 L126 190 L121 202 Z" fill="#FFFFFF" stroke-width="3"/>
+  </g>
+</svg>
+</g><g><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" x="592.667" y="516" width="64" height="64" preserveAspectRatio="xMidYMid meet">
+  <!-- B: the folder IS Puirkle - green folder, maid-frill tab, pointed ears, red eyes, fang -->
+  <g stroke="#1E1E24" stroke-width="7" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M44 132 L8 104 L44 180 Z" fill="#F6E1CF"/>
+    <path d="M212 132 L248 104 L212 180 Z" fill="#F6E1CF"/>
+    <!-- back panel with tab -->
+    <path d="M36 70 Q36 58 48 58 L108 58 L124 76 L208 76 Q220 76 220 88 L220 200 L36 200 Z" fill="#23A83A"/>
+    <!-- maid frill + headband along the tab -->
+    <path d="M40 58 Q50 40 60 56 Q70 40 80 56 Q90 40 100 56 Q108 44 114 62" fill="#FFFFFF" stroke-width="5"/>
+    <path d="M38 64 L110 64" stroke-width="9"/>
+    <!-- bow on the tab -->
+    <path d="M112 66 L94 52 L96 80 Z M112 66 L130 52 L128 80 Z" fill="#FFFFFF" stroke-width="5"/>
+    <circle cx="112" cy="66" r="6" fill="#FFFFFF" stroke-width="5"/>
+    <!-- front panel -->
+    <rect x="30" y="98" width="196" height="126" rx="16" fill="#3DDC4A"/>
+    <!-- face -->
+    <ellipse cx="94" cy="160" rx="17" ry="22" fill="#C62828"/>
+    <ellipse cx="162" cy="160" rx="17" ry="22" fill="#C62828"/>
+    <path d="M74 132h38M144 132h38" fill="none" stroke-width="8"/>
+    <path d="M108 190 Q128 216 148 190 Z" fill="#E7785E" stroke-width="5"/>
+    <path d="M116 190 L126 190 L121 202 Z" fill="#FFFFFF" stroke-width="3"/>
+  </g>
+</svg>
+</g><text x="624.667" y="600" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#8a8a8a" text-anchor="middle">64px</text><g><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" x="682.667" y="548" width="32" height="32" preserveAspectRatio="xMidYMid meet">
+  <!-- B: the folder IS Puirkle - green folder, maid-frill tab, pointed ears, red eyes, fang -->
+  <g stroke="#1E1E24" stroke-width="7" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M44 132 L8 104 L44 180 Z" fill="#F6E1CF"/>
+    <path d="M212 132 L248 104 L212 180 Z" fill="#F6E1CF"/>
+    <!-- back panel with tab -->
+    <path d="M36 70 Q36 58 48 58 L108 58 L124 76 L208 76 Q220 76 220 88 L220 200 L36 200 Z" fill="#23A83A"/>
+    <!-- maid frill + headband along the tab -->
+    <path d="M40 58 Q50 40 60 56 Q70 40 80 56 Q90 40 100 56 Q108 44 114 62" fill="#FFFFFF" stroke-width="5"/>
+    <path d="M38 64 L110 64" stroke-width="9"/>
+    <!-- bow on the tab -->
+    <path d="M112 66 L94 52 L96 80 Z M112 66 L130 52 L128 80 Z" fill="#FFFFFF" stroke-width="5"/>
+    <circle cx="112" cy="66" r="6" fill="#FFFFFF" stroke-width="5"/>
+    <!-- front panel -->
+    <rect x="30" y="98" width="196" height="126" rx="16" fill="#3DDC4A"/>
+    <!-- face -->
+    <ellipse cx="94" cy="160" rx="17" ry="22" fill="#C62828"/>
+    <ellipse cx="162" cy="160" rx="17" ry="22" fill="#C62828"/>
+    <path d="M74 132h38M144 132h38" fill="none" stroke-width="8"/>
+    <path d="M108 190 Q128 216 148 190 Z" fill="#E7785E" stroke-width="5"/>
+    <path d="M116 190 L126 190 L121 202 Z" fill="#FFFFFF" stroke-width="3"/>
+  </g>
+</svg>
+</g><text x="698.667" y="600" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#8a8a8a" text-anchor="middle">32px</text><g><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" x="740.667" y="564" width="16" height="16" preserveAspectRatio="xMidYMid meet">
+  <!-- B: the folder IS Puirkle - green folder, maid-frill tab, pointed ears, red eyes, fang -->
+  <g stroke="#1E1E24" stroke-width="7" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M44 132 L8 104 L44 180 Z" fill="#F6E1CF"/>
+    <path d="M212 132 L248 104 L212 180 Z" fill="#F6E1CF"/>
+    <!-- back panel with tab -->
+    <path d="M36 70 Q36 58 48 58 L108 58 L124 76 L208 76 Q220 76 220 88 L220 200 L36 200 Z" fill="#23A83A"/>
+    <!-- maid frill + headband along the tab -->
+    <path d="M40 58 Q50 40 60 56 Q70 40 80 56 Q90 40 100 56 Q108 44 114 62" fill="#FFFFFF" stroke-width="5"/>
+    <path d="M38 64 L110 64" stroke-width="9"/>
+    <!-- bow on the tab -->
+    <path d="M112 66 L94 52 L96 80 Z M112 66 L130 52 L128 80 Z" fill="#FFFFFF" stroke-width="5"/>
+    <circle cx="112" cy="66" r="6" fill="#FFFFFF" stroke-width="5"/>
+    <!-- front panel -->
+    <rect x="30" y="98" width="196" height="126" rx="16" fill="#3DDC4A"/>
+    <!-- face -->
+    <ellipse cx="94" cy="160" rx="17" ry="22" fill="#C62828"/>
+    <ellipse cx="162" cy="160" rx="17" ry="22" fill="#C62828"/>
+    <path d="M74 132h38M144 132h38" fill="none" stroke-width="8"/>
+    <path d="M108 190 Q128 216 148 190 Z" fill="#E7785E" stroke-width="5"/>
+    <path d="M116 190 L126 190 L121 202 Z" fill="#FFFFFF" stroke-width="3"/>
+  </g>
+</svg>
+</g><text x="748.667" y="600" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#8a8a8a" text-anchor="middle">16px</text><text x="592.6666666666667" y="636" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="26" font-weight="700" fill="#161616">B · Folder-head</text><text x="592.6666666666667" y="664" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="15" font-weight="700" fill="#161616" letter-spacing="1.5">RECOMMENDED</text><text x="592.6666666666667" y="698" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="19" fill="#555">The folder IS Puirkle: tab frill, ears,</text><text x="592.6666666666667" y="724" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="19" fill="#555">fang</text><rect x="1065.33" y="150" width="474.667" height="630" rx="18" fill="#fff" stroke="#e4e4e0" stroke-width="1"/><g><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" x="1095.33" y="190" width="414.667" height="300" preserveAspectRatio="xMidYMid meet">
+  <!-- C: a server rack wearing Puirkle's hair and headband, a folder sliding out of the bottom bay -->
+  <g stroke="#1E1E24" stroke-width="6" stroke-linejoin="round" stroke-linecap="round">
+    <!-- side hair -->
+    <path d="M44 96 L44 196 Q56 188 66 198 L66 96 Z" fill="#3DDC4A"/>
+    <path d="M212 96 L212 196 Q200 188 190 198 L190 96 Z" fill="#3DDC4A"/>
+    <!-- rack body -->
+    <rect x="58" y="70" width="140" height="172" rx="16" fill="#2B2D35"/>
+    <!-- face unit -->
+    <rect x="72" y="104" width="112" height="62" rx="8" fill="#FBEDE2" stroke-width="4"/>
+    <ellipse cx="106" cy="134" rx="10" ry="13" fill="#C62828" stroke-width="4"/>
+    <ellipse cx="150" cy="134" rx="10" ry="13" fill="#C62828" stroke-width="4"/>
+    <path d="M94 118h24M138 118h24" fill="none" stroke-width="5"/>
+    <path d="M118 150 Q128 164 138 150 Z" fill="#E7785E" stroke-width="3.5"/>
+    <path d="M122 150 L127 150 L124.5 156 Z" fill="#FFFFFF" stroke-width="2"/>
+    <!-- drive unit with LED -->
+    <rect x="72" y="176" width="112" height="24" rx="6" fill="#3A3D48" stroke-width="4"/>
+    <circle cx="170" cy="188" r="5" fill="#4BE15A" stroke="none"/>
+    <path d="M84 188h40" stroke="#6B6F7D" stroke-width="4"/>
+    <!-- folder sliding out of the bottom bay -->
+    <rect x="72" y="210" width="112" height="22" rx="6" fill="#14151A" stroke-width="4"/>
+    <path d="M96 222 L96 206 Q96 200 102 200 L120 200 L126 206 L158 206 Q164 206 164 212 L164 222 Z" fill="#F7C64B" stroke-width="4"/>
+    <!-- bangs over the top of the rack -->
+    <path d="M50 108 L50 74 C70 30 186 30 206 74 L206 108 Q198 92 190 102 Q182 84 170 100 Q160 82 150 98 Q140 80 128 98 Q116 80 106 98 Q96 82 86 100 Q74 84 66 102 Q58 92 50 108 Z" fill="#3DDC4A"/>
+    <!-- headband + frill + bow -->
+    <path d="M48 66 Q128 0 208 66" fill="none" stroke="#FFFFFF" stroke-width="20"/>
+    <path d="M48 66 Q128 0 208 66" fill="none" stroke-width="4"/>
+    <path d="M56 74 Q128 16 200 74" fill="none" stroke-width="11"/>
+    <path d="M70 52 L48 34 L48 68 Z M70 52 L92 34 L92 68 Z" fill="#FFFFFF"/>
+    <circle cx="70" cy="52" r="7" fill="#FFFFFF"/>
+  </g>
+</svg>
+</g><g><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" x="1095.33" y="516" width="64" height="64" preserveAspectRatio="xMidYMid meet">
+  <!-- C: a server rack wearing Puirkle's hair and headband, a folder sliding out of the bottom bay -->
+  <g stroke="#1E1E24" stroke-width="6" stroke-linejoin="round" stroke-linecap="round">
+    <!-- side hair -->
+    <path d="M44 96 L44 196 Q56 188 66 198 L66 96 Z" fill="#3DDC4A"/>
+    <path d="M212 96 L212 196 Q200 188 190 198 L190 96 Z" fill="#3DDC4A"/>
+    <!-- rack body -->
+    <rect x="58" y="70" width="140" height="172" rx="16" fill="#2B2D35"/>
+    <!-- face unit -->
+    <rect x="72" y="104" width="112" height="62" rx="8" fill="#FBEDE2" stroke-width="4"/>
+    <ellipse cx="106" cy="134" rx="10" ry="13" fill="#C62828" stroke-width="4"/>
+    <ellipse cx="150" cy="134" rx="10" ry="13" fill="#C62828" stroke-width="4"/>
+    <path d="M94 118h24M138 118h24" fill="none" stroke-width="5"/>
+    <path d="M118 150 Q128 164 138 150 Z" fill="#E7785E" stroke-width="3.5"/>
+    <path d="M122 150 L127 150 L124.5 156 Z" fill="#FFFFFF" stroke-width="2"/>
+    <!-- drive unit with LED -->
+    <rect x="72" y="176" width="112" height="24" rx="6" fill="#3A3D48" stroke-width="4"/>
+    <circle cx="170" cy="188" r="5" fill="#4BE15A" stroke="none"/>
+    <path d="M84 188h40" stroke="#6B6F7D" stroke-width="4"/>
+    <!-- folder sliding out of the bottom bay -->
+    <rect x="72" y="210" width="112" height="22" rx="6" fill="#14151A" stroke-width="4"/>
+    <path d="M96 222 L96 206 Q96 200 102 200 L120 200 L126 206 L158 206 Q164 206 164 212 L164 222 Z" fill="#F7C64B" stroke-width="4"/>
+    <!-- bangs over the top of the rack -->
+    <path d="M50 108 L50 74 C70 30 186 30 206 74 L206 108 Q198 92 190 102 Q182 84 170 100 Q160 82 150 98 Q140 80 128 98 Q116 80 106 98 Q96 82 86 100 Q74 84 66 102 Q58 92 50 108 Z" fill="#3DDC4A"/>
+    <!-- headband + frill + bow -->
+    <path d="M48 66 Q128 0 208 66" fill="none" stroke="#FFFFFF" stroke-width="20"/>
+    <path d="M48 66 Q128 0 208 66" fill="none" stroke-width="4"/>
+    <path d="M56 74 Q128 16 200 74" fill="none" stroke-width="11"/>
+    <path d="M70 52 L48 34 L48 68 Z M70 52 L92 34 L92 68 Z" fill="#FFFFFF"/>
+    <circle cx="70" cy="52" r="7" fill="#FFFFFF"/>
+  </g>
+</svg>
+</g><text x="1127.33" y="600" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#8a8a8a" text-anchor="middle">64px</text><g><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" x="1185.33" y="548" width="32" height="32" preserveAspectRatio="xMidYMid meet">
+  <!-- C: a server rack wearing Puirkle's hair and headband, a folder sliding out of the bottom bay -->
+  <g stroke="#1E1E24" stroke-width="6" stroke-linejoin="round" stroke-linecap="round">
+    <!-- side hair -->
+    <path d="M44 96 L44 196 Q56 188 66 198 L66 96 Z" fill="#3DDC4A"/>
+    <path d="M212 96 L212 196 Q200 188 190 198 L190 96 Z" fill="#3DDC4A"/>
+    <!-- rack body -->
+    <rect x="58" y="70" width="140" height="172" rx="16" fill="#2B2D35"/>
+    <!-- face unit -->
+    <rect x="72" y="104" width="112" height="62" rx="8" fill="#FBEDE2" stroke-width="4"/>
+    <ellipse cx="106" cy="134" rx="10" ry="13" fill="#C62828" stroke-width="4"/>
+    <ellipse cx="150" cy="134" rx="10" ry="13" fill="#C62828" stroke-width="4"/>
+    <path d="M94 118h24M138 118h24" fill="none" stroke-width="5"/>
+    <path d="M118 150 Q128 164 138 150 Z" fill="#E7785E" stroke-width="3.5"/>
+    <path d="M122 150 L127 150 L124.5 156 Z" fill="#FFFFFF" stroke-width="2"/>
+    <!-- drive unit with LED -->
+    <rect x="72" y="176" width="112" height="24" rx="6" fill="#3A3D48" stroke-width="4"/>
+    <circle cx="170" cy="188" r="5" fill="#4BE15A" stroke="none"/>
+    <path d="M84 188h40" stroke="#6B6F7D" stroke-width="4"/>
+    <!-- folder sliding out of the bottom bay -->
+    <rect x="72" y="210" width="112" height="22" rx="6" fill="#14151A" stroke-width="4"/>
+    <path d="M96 222 L96 206 Q96 200 102 200 L120 200 L126 206 L158 206 Q164 206 164 212 L164 222 Z" fill="#F7C64B" stroke-width="4"/>
+    <!-- bangs over the top of the rack -->
+    <path d="M50 108 L50 74 C70 30 186 30 206 74 L206 108 Q198 92 190 102 Q182 84 170 100 Q160 82 150 98 Q140 80 128 98 Q116 80 106 98 Q96 82 86 100 Q74 84 66 102 Q58 92 50 108 Z" fill="#3DDC4A"/>
+    <!-- headband + frill + bow -->
+    <path d="M48 66 Q128 0 208 66" fill="none" stroke="#FFFFFF" stroke-width="20"/>
+    <path d="M48 66 Q128 0 208 66" fill="none" stroke-width="4"/>
+    <path d="M56 74 Q128 16 200 74" fill="none" stroke-width="11"/>
+    <path d="M70 52 L48 34 L48 68 Z M70 52 L92 34 L92 68 Z" fill="#FFFFFF"/>
+    <circle cx="70" cy="52" r="7" fill="#FFFFFF"/>
+  </g>
+</svg>
+</g><text x="1201.33" y="600" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#8a8a8a" text-anchor="middle">32px</text><g><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" x="1243.33" y="564" width="16" height="16" preserveAspectRatio="xMidYMid meet">
+  <!-- C: a server rack wearing Puirkle's hair and headband, a folder sliding out of the bottom bay -->
+  <g stroke="#1E1E24" stroke-width="6" stroke-linejoin="round" stroke-linecap="round">
+    <!-- side hair -->
+    <path d="M44 96 L44 196 Q56 188 66 198 L66 96 Z" fill="#3DDC4A"/>
+    <path d="M212 96 L212 196 Q200 188 190 198 L190 96 Z" fill="#3DDC4A"/>
+    <!-- rack body -->
+    <rect x="58" y="70" width="140" height="172" rx="16" fill="#2B2D35"/>
+    <!-- face unit -->
+    <rect x="72" y="104" width="112" height="62" rx="8" fill="#FBEDE2" stroke-width="4"/>
+    <ellipse cx="106" cy="134" rx="10" ry="13" fill="#C62828" stroke-width="4"/>
+    <ellipse cx="150" cy="134" rx="10" ry="13" fill="#C62828" stroke-width="4"/>
+    <path d="M94 118h24M138 118h24" fill="none" stroke-width="5"/>
+    <path d="M118 150 Q128 164 138 150 Z" fill="#E7785E" stroke-width="3.5"/>
+    <path d="M122 150 L127 150 L124.5 156 Z" fill="#FFFFFF" stroke-width="2"/>
+    <!-- drive unit with LED -->
+    <rect x="72" y="176" width="112" height="24" rx="6" fill="#3A3D48" stroke-width="4"/>
+    <circle cx="170" cy="188" r="5" fill="#4BE15A" stroke="none"/>
+    <path d="M84 188h40" stroke="#6B6F7D" stroke-width="4"/>
+    <!-- folder sliding out of the bottom bay -->
+    <rect x="72" y="210" width="112" height="22" rx="6" fill="#14151A" stroke-width="4"/>
+    <path d="M96 222 L96 206 Q96 200 102 200 L120 200 L126 206 L158 206 Q164 206 164 212 L164 222 Z" fill="#F7C64B" stroke-width="4"/>
+    <!-- bangs over the top of the rack -->
+    <path d="M50 108 L50 74 C70 30 186 30 206 74 L206 108 Q198 92 190 102 Q182 84 170 100 Q160 82 150 98 Q140 80 128 98 Q116 80 106 98 Q96 82 86 100 Q74 84 66 102 Q58 92 50 108 Z" fill="#3DDC4A"/>
+    <!-- headband + frill + bow -->
+    <path d="M48 66 Q128 0 208 66" fill="none" stroke="#FFFFFF" stroke-width="20"/>
+    <path d="M48 66 Q128 0 208 66" fill="none" stroke-width="4"/>
+    <path d="M56 74 Q128 16 200 74" fill="none" stroke-width="11"/>
+    <path d="M70 52 L48 34 L48 68 Z M70 52 L92 34 L92 68 Z" fill="#FFFFFF"/>
+    <circle cx="70" cy="52" r="7" fill="#FFFFFF"/>
+  </g>
+</svg>
+</g><text x="1251.33" y="600" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" fill="#8a8a8a" text-anchor="middle">16px</text><text x="1095.3333333333335" y="636" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="26" font-weight="700" fill="#161616">C · Rack-maid</text><text x="1095.3333333333335" y="670" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="19" fill="#555">A server rack with her face, a file sliding</text><text x="1095.3333333333335" y="696" font-family="system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="19" fill="#555">out</text></svg>

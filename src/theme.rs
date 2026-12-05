@@ -187,49 +187,23 @@ fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-/// A 64x64 purple icon drawn in code. `server` draws a slightly different mark.
-pub fn app_icon(server: bool) -> egui::IconData {
-    const N: u32 = 64;
-    let mut rgba = Vec::with_capacity((N * N * 4) as usize);
-    let c = (N as f32 - 1.0) / 2.0;
-    for y in 0..N {
-        for x in 0..N {
-            let dx = x as f32 - c;
-            let dy = y as f32 - c;
-            let r = (dx * dx + dy * dy).sqrt();
-            let mark = if server {
-                // three stacked bars, like a server rack
-                dx.abs() < 15.0 && [-10.0f32, 0.0, 10.0].iter().any(|row| (dy - row).abs() < 3.5)
-            } else {
-                dx.abs() + dy.abs() < 15.0
-            };
-            let px = if mark {
-                [255, 255, 255, 255]
-            } else if r < 30.0 {
-                let t = (y as f32 / N as f32 * 60.0) as u8;
-                if server {
-                    [40 - t / 3, 150 - t / 2, 120 - t / 2, 255]
-                } else {
-                    [139 - t / 2, 92 - t / 3, 246 - t / 2, 255]
-                }
-            } else if r < 31.5 {
-                let a = ((31.5 - r) / 1.5 * 255.0) as u8;
-                if server {
-                    [40, 150, 120, a]
-                } else {
-                    [139, 92, 246, a]
-                }
-            } else {
-                [0, 0, 0, 0]
-            };
-            rgba.extend_from_slice(&px);
-        }
-    }
-    egui::IconData { rgba, width: N, height: N }
+/// The window and taskbar icon: the PuirkleFTP logo (logo/puirkleftp-logo-256.png).
+pub fn app_icon(_server: bool) -> egui::IconData {
+    eframe::icon_data::from_png_bytes(include_bytes!("../logo/puirkleftp-logo-256.png")).expect("logo PNG")
 }
 
 /// A small coloured circle (drawn, so it never shows as a missing-font box).
 pub fn status_dot(ui: &mut eframe::egui::Ui, color: eframe::egui::Color32) {
     let (rect, _) = ui.allocate_exact_size(eframe::egui::vec2(10.0, 10.0), eframe::egui::Sense::hover());
     ui.painter().circle_filled(rect.center(), 4.0, color);
+}
+
+#[cfg(test)]
+mod icon_tests {
+    #[test]
+    fn logo_icon_loads() {
+        let i = super::app_icon(false);
+        assert_eq!((i.width, i.height), (256, 256));
+        assert_eq!(i.rgba.len(), 256 * 256 * 4);
+    }
 }

@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <!-- A: Puirkle peeks over a server rack, holding a folder -->
+  <g stroke="#1E1E24" stroke-width="5" stroke-linejoin="round" stroke-linecap="round">
+    <!-- server rack -->
+    <rect x="140" y="52" width="100" height="186" rx="14" fill="#2B2D35"/>
+    <g fill="#3A3D48" stroke-width="3">
+      <rect x="152" y="70" width="76" height="34" rx="6"/>
+      <rect x="152" y="114" width="76" height="34" rx="6"/>
+      <rect x="152" y="158" width="76" height="34" rx="6"/>
+    </g>
+    <g fill="#4BE15A" stroke="none">
+      <circle cx="214" cy="87" r="6"/><circle cx="214" cy="131" r="6"/><circle cx="214" cy="175" r="6"/>
+    </g>
+    <g stroke="#6B6F7D" stroke-width="4"><path d="M164 87h28M164 131h28M164 175h28"/></g>
+    <!-- head -->
+    <g transform="translate(-12 -6) scale(0.82)">
+      <path d="M40 210 L40 118 C40 64 80 30 128 30 C176 30 216 64 216 118 L216 210 C204 200 192 204 184 214 L184 150 L72 150 L72 214 C64 204 52 200 40 210 Z" fill="#3DDC4A"/>
+      <path d="M70 140 L30 118 L72 168 Z" fill="#F6E1CF"/>
+      <path d="M186 140 L226 118 L184 168 Z" fill="#F6E1CF"/>
+      <ellipse cx="128" cy="146" rx="60" ry="54" fill="#FBEDE2"/>
+      <path d="M64 140 L64 112 C80 64 176 64 192 112 L192 140 Q184 124 176 134 Q168 112 156 132 Q146 110 136 130 Q128 108 120 130 Q110 110 100 132 Q88 112 80 134 Q72 124 64 140 Z" fill="#3DDC4A"/>
+      <path d="M44 98 Q128 4 212 98" fill="none" stroke="#FFFFFF" stroke-width="22"/>
+      <path d="M44 98 Q128 4 212 98" fill="none" stroke-width="5"/>
+      <path d="M52 106 Q128 22 204 106" fill="none" stroke-width="12"/>
+      <path d="M62 84 L38 66 L40 100 Z M62 84 L86 64 L84 100 Z" fill="#FFFFFF"/>
+      <circle cx="62" cy="84" r="7" fill="#FFFFFF"/>
+      <ellipse cx="104" cy="160" rx="13" ry="16" fill="#C62828"/>
+      <ellipse cx="152" cy="160" rx="13" ry="16" fill="#C62828"/>
+      <path d="M88 143h30M138 143h30" fill="none" stroke-width="6"/>
+      <path d="M114 182 Q128 202 142 182 Z" fill="#E7785E"/>
+      <path d="M120 182 L126 182 L123 190 Z" fill="#FFFFFF" stroke-width="2.5"/>
+    </g>
+    <!-- folder held in front -->
+    <path d="M18 160 L18 236 Q18 244 26 244 L150 244 Q158 244 158 236 L158 172 Q158 166 152 166 L82 166 L72 154 L26 154 Q18 154 18 160 Z" fill="#E8A92E"/>
+    <path d="M14 182 Q14 176 20 176 L160 176 Q166 176 165 182 L158 238 Q157 244 150 244 L26 244 Q20 244 19 238 Z" fill="#F7C64B"/>
+  </g>
+</svg>

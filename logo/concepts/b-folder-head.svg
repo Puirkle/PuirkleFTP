@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <!-- B: the folder IS Puirkle - green folder, maid-frill tab, pointed ears, red eyes, fang -->
+  <g stroke="#1E1E24" stroke-width="7" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M44 132 L8 104 L44 180 Z" fill="#F6E1CF"/>
+    <path d="M212 132 L248 104 L212 180 Z" fill="#F6E1CF"/>
+    <!-- back panel with tab -->
+    <path d="M36 70 Q36 58 48 58 L108 58 L124 76 L208 76 Q220 76 220 88 L220 200 L36 200 Z" fill="#23A83A"/>
+    <!-- maid frill + headband along the tab -->
+    <path d="M40 58 Q50 40 60 56 Q70 40 80 56 Q90 40 100 56 Q108 44 114 62" fill="#FFFFFF" stroke-width="5"/>
+    <path d="M38 64 L110 64" stroke-width="9"/>
+    <!-- bow on the tab -->
+    <path d="M112 66 L94 52 L96 80 Z M112 66 L130 52 L128 80 Z" fill="#FFFFFF" stroke-width="5"/>
+    <circle cx="112" cy="66" r="6" fill="#FFFFFF" stroke-width="5"/>
+    <!-- front panel -->
+    <rect x="30" y="98" width="196" height="126" rx="16" fill="#3DDC4A"/>
+    <!-- face -->
+    <ellipse cx="94" cy="160" rx="17" ry="22" fill="#C62828"/>
+    <ellipse cx="162" cy="160" rx="17" ry="22" fill="#C62828"/>
+    <path d="M74 132h38M144 132h38" fill="none" stroke-width="8"/>
+    <path d="M108 190 Q128 216 148 190 Z" fill="#E7785E" stroke-width="5"/>
+    <path d="M116 190 L126 190 L121 202 Z" fill="#FFFFFF" stroke-width="3"/>
+  </g>
+</svg>
