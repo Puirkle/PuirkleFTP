@@ -6,8 +6,11 @@ use std::time::SystemTime;
 /// How we talk to the server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum Protocol {
-    /// Plain FTP (no encryption).
+    /// Find out when connecting: SFTP if the server speaks SSH, otherwise FTPS when the
+    /// server offers it, otherwise plain FTP (see `remote::connect`).
     #[default]
+    Auto,
+    /// Plain FTP (no encryption).
     Ftp,
     /// Explicit FTP over TLS (AUTH TLS) with certificate verification.
     Ftps,
@@ -18,10 +21,11 @@ pub enum Protocol {
 }
 
 impl Protocol {
-    pub const ALL: [Protocol; 4] = [Protocol::Ftp, Protocol::Ftps, Protocol::FtpsInsecure, Protocol::Sftp];
+    pub const ALL: [Protocol; 5] = [Protocol::Auto, Protocol::Ftp, Protocol::Ftps, Protocol::FtpsInsecure, Protocol::Sftp];
 
     pub fn label(self) -> &'static str {
         match self {
+            Protocol::Auto => "Auto detect",
             Protocol::Ftp => "FTP",
             Protocol::Ftps => "FTPS (TLS)",
             Protocol::FtpsInsecure => "FTPS (allow self-signed)",
@@ -111,7 +115,7 @@ impl Default for Site {
             port: 21,
             user: String::new(),
             password: String::new(),
-            protocol: Protocol::Ftp,
+            protocol: Protocol::Auto,
             save_password: false,
             remote_dir: String::new(),
             local_dir: String::new(),
@@ -144,7 +148,7 @@ impl Site {
             }
             h = rest.to_string();
         } else if let Some(rest) = h.strip_prefix("ftps://") {
-            if self.protocol == Protocol::Ftp {
+            if matches!(self.protocol, Protocol::Ftp | Protocol::Auto) {
                 self.protocol = Protocol::Ftps;
             }
             h = rest.to_string();

@@ -34,6 +34,10 @@ still cannot open, a message says why. To force one renderer, set `PUIRKLE_RENDE
 - **Quick connect bar**: host, user, password, port and protocol. You can paste addresses such as
   `ftp://user@host:2121/folder` or `sftp://user@host/home/user`.
 - **Protocols**:
+  - **Auto detect** (the default): SFTP when the server speaks SSH; otherwise FTPS, and plain FTP
+    only when the server has no FTPS. A self-signed certificate is accepted with a warning in the
+    log (pick *FTPS (TLS)* to refuse it). If port 21 is closed, SFTP on port 22 is tried. The
+    result is remembered for the session, so transfers don't detect again.
   - FTP
   - FTPS (explicit TLS), with an option to accept self-signed certificates
   - SFTP, with a password or a key file (Ed25519, ECDSA and RSA keys all work). The first time you

@@ -2606,7 +2606,7 @@ impl PuirkleApp {
                                 ui.checkbox(&mut s.save_password, tr("Remember password"))
                                     .on_hover_text(tr("Saved encrypted, readable only by your Windows account"));
                                 ui.end_row();
-                                if s.protocol == Protocol::Sftp {
+                                if matches!(s.protocol, Protocol::Sftp | Protocol::Auto) {
                                     ui.label(tr("Key file"));
                                     ui.horizontal(|ui| {
                                         ui.add(

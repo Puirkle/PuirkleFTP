@@ -1032,6 +1032,7 @@ mod tests {
         let proto = match std::env::var("PUIRKLE_TEST_PROTO").as_deref() {
             Ok("sftp") => Protocol::Sftp,
             Ok("ftps-insecure") => Protocol::FtpsInsecure,
+            Ok("auto") => Protocol::Auto,
             _ => Protocol::Ftp,
         };
         let site = site_from_env("PUIRKLE_TEST_FTP", proto);
@@ -1149,6 +1150,7 @@ mod tests {
         let proto = match std::env::var("PUIRKLE_TEST_PROTO").as_deref() {
             Ok("sftp") => Protocol::Sftp,
             Ok("ftps-insecure") => Protocol::FtpsInsecure,
+            Ok("auto") => Protocol::Auto,
             _ => Protocol::Ftp,
         };
         let mut site = site_from_env("PUIRKLE_TEST_FTP", proto);

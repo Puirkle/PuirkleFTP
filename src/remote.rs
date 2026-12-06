@@ -68,6 +68,9 @@ pub struct ConnectInfo {
 }
 
 pub fn connect(site: &Site) -> Result<(Remote, ConnectInfo), String> {
+    if site.protocol == Protocol::Auto {
+        return connect_auto(site);
+    }
     let host = site.host.trim();
     if let Some(proxy) = crate::net::proxy() {
         let tcp = crate::net::via_proxy(&proxy, host, site.port, Duration::from_secs(20))
@@ -101,6 +104,103 @@ pub fn connect(site: &Site) -> Result<(Remote, ConnectInfo), String> {
         }
     }
     Err(last)
+}
+
+// --- Auto detect -----------------------------------------------------------
+
+/// Start of the error when the server refuses AUTH TLS (it has no FTPS).
+const NO_TLS: &str = "The server does not offer FTPS";
+/// Start of the error when the TLS handshake fails (usually an untrusted certificate).
+const TLS_FAILED: &str = "Secure (TLS) connection failed";
+
+/// What Auto detect found per server ("host:port" as typed), so the transfer
+/// connections and reconnects of this session skip the detection.
+fn detected() -> &'static std::sync::Mutex<std::collections::HashMap<String, (Protocol, u16)>> {
+    static M: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, (Protocol, u16)>>> =
+        std::sync::OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// What the server says first: "SSH-2.0-…" for SFTP, "220 …" for FTP.
+fn greeting(site: &Site, port: u16) -> Result<String, String> {
+    let host = site.host.trim();
+    let mut tcp = match crate::net::proxy() {
+        Some(p) => crate::net::via_proxy(&p, host, port, Duration::from_secs(15)),
+        None => {
+            let mut last = io::Error::new(io::ErrorKind::NotFound, "no address");
+            let mut found = None;
+            for addr in (host, port).to_socket_addrs().map_err(|e| format!("Cannot find server \"{host}\": {e}"))? {
+                match std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(10)) {
+                    Ok(s) => {
+                        found = Some(s);
+                        break;
+                    }
+                    Err(e) => last = e,
+                }
+            }
+            found.ok_or(last)
+        }
+    }
+    .map_err(|e| format!("Cannot connect to {host}:{port}: {e}"))?;
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(8)));
+    let mut buf = [0u8; 64];
+    let n = tcp.read(&mut buf).unwrap_or(0);
+    Ok(String::from_utf8_lossy(&buf[..n]).into_owned())
+}
+
+/// Sftp when the server greets in SSH, else Ftps (to try first), and the port to use.
+fn detect(site: &Site, notes: &mut Vec<String>) -> Result<(Protocol, u16), String> {
+    let (hello, port) = match greeting(site, site.port) {
+        Ok(h) => (h, site.port),
+        Err(e) if site.port == 21 => match greeting(site, 22) {
+            Ok(h) if h.starts_with("SSH-") => {
+                notes.push("Port 21 is closed; found SFTP on port 22.".to_string());
+                (h, 22)
+            }
+            _ => return Err(e),
+        },
+        Err(e) => return Err(e),
+    };
+    Ok((if hello.starts_with("SSH-") { Protocol::Sftp } else { Protocol::Ftps }, port))
+}
+
+/// Auto detect: SFTP when the server speaks SSH; otherwise FTPS, falling back to FTPS
+/// that accepts the server's own (self-signed) certificate, and to plain FTP when the
+/// server has no FTPS. Port 21 that is closed is tried as SFTP on port 22.
+fn connect_auto(site: &Site) -> Result<(Remote, ConnectInfo), String> {
+    let key = format!("{}:{}", site.host.trim().to_lowercase(), site.port);
+    let known = detected().lock().unwrap().get(&key).copied();
+    let mut notes = Vec::new();
+    let (proto, port) = match known {
+        Some(k) => k,
+        None => detect(site, &mut notes)?,
+    };
+    let attempt = |p: Protocol| connect(&Site { protocol: p, port, ..site.clone() });
+    let (result, used) = match proto {
+        Protocol::Ftps => match attempt(Protocol::Ftps) {
+            Err(e) if e.starts_with(TLS_FAILED) => {
+                notes.push(format!(
+                    "The server's certificate is not trusted ({}). Connected encrypted anyway, but the server's \
+                     identity is not checked. Pick \"FTPS (TLS)\" to refuse such servers.",
+                    e.trim_start_matches(TLS_FAILED).trim_start_matches(':').trim()
+                ));
+                (attempt(Protocol::FtpsInsecure), Protocol::FtpsInsecure)
+            }
+            Err(e) if e.starts_with(NO_TLS) => {
+                notes.push("The server does not offer FTPS: connected with plain FTP, which is not encrypted.".to_string());
+                (attempt(Protocol::Ftp), Protocol::Ftp)
+            }
+            r => (r, Protocol::Ftps),
+        },
+        p => (attempt(p), p),
+    };
+    let (remote, mut info) = result?;
+    if known.is_none() {
+        notes.insert(0, format!("Auto detect: {}.", used.label()));
+        detected().lock().unwrap().insert(key, (used, port));
+    }
+    notes.append(&mut info.messages);
+    Ok((remote, ConnectInfo { messages: notes }))
 }
 
 /// Could not reach this address (try the next one) vs. a real failure.
@@ -164,7 +264,10 @@ fn connect_ftp_stream(site: &Site, tcp: std::net::TcpStream, proxied: bool) -> R
         let tls = builder.build().map_err(|e| format!("TLS setup failed: {e}"))?;
         ftp = ftp
             .into_secure(NativeTlsConnector::from(tls), host)
-            .map_err(|e| format!("Secure (TLS) connection failed: {e}"))?;
+            .map_err(|e| match e {
+                FtpError::UnexpectedResponse(r) => format!("{NO_TLS} (it answered AUTH TLS with {r})."),
+                e => format!("{TLS_FAILED}: {e}"),
+            })?;
     }
 
     if let Some(w) = ftp.get_welcome_msg() {
@@ -471,3 +574,36 @@ pub fn copy_with_progress(
 }
 
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A one-shot server that greets with `hello`; returns its port.
+    fn greeter(hello: &'static str) -> u16 {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = l.accept() {
+                let _ = s.write_all(hello.as_bytes());
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn auto_detect_reads_the_greeting() {
+        for (hello, want) in [("SSH-2.0-OpenSSH_9.6\r\n", Protocol::Sftp), ("220 Welcome\r\n", Protocol::Ftps)] {
+            let port = greeter(hello);
+            let site = Site { host: "127.0.0.1".into(), port, ..Site::default() };
+            assert_eq!(site.protocol, Protocol::Auto, "Auto detect is the default");
+            let mut notes = Vec::new();
+            assert_eq!(detect(&site, &mut notes).unwrap(), (want, port), "{hello}");
+        }
+        // Nothing listening: a clear error, not a guess.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let site = Site { host: "127.0.0.1".into(), port: closed, ..Site::default() };
+        assert!(detect(&site, &mut Vec::new()).unwrap_err().contains("Cannot connect"));
+    }
+}

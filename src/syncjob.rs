@@ -1005,6 +1005,7 @@ mod tests {
         let proto = match std::env::var("PUIRKLE_TEST_PROTO").as_deref() {
             Ok("sftp") => Protocol::Sftp,
             Ok("ftps-insecure") => Protocol::FtpsInsecure,
+            Ok("auto") => Protocol::Auto,
             _ => Protocol::Ftp,
         };
         let site = Site { host: p[0].into(), port: p[1].parse().unwrap(), user: p[2].into(), password: p[3].into(), protocol: proto, ..Default::default() };
